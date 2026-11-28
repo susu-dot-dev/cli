@@ -62,6 +62,10 @@ ci: check audit ## Full local equivalent of CI
 build: ## Build release binary
 	cargo build --release --locked
 
+.PHONY: install
+install: ## Install release binary to ~/.cargo/bin
+	cargo install --path . --locked
+
 .PHONY: clean
 clean: ## Remove build and coverage artifacts
 	cargo clean
