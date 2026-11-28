@@ -133,11 +133,27 @@ pub fn build_cli() -> ClapCommand {
     ClapCommand::new(NAME)
         .version(VERSION)
         .about(DESCRIPTION)
+        .after_help(
+            "\
+Keys and saved blobs expire after 30 minutes (override directory with SUSU_KEY_DIR).
+
+Examples:
+  susu keygen                                 # Print a public key for auth.susu.dev
+  susu decrypt <SEALED>                       # Print secret in an interactive terminal
+  susu decrypt <SEALED> --env API_KEY -- cmd  # Run cmd with the secret in API_KEY
+  BLOB=$(susu save <PUBKEY> <SEALED>)         # Save sealed secret and capture its blob ID
+  susu decrypt \"$BLOB\" --stdin -- cmd         # Decrypt saved blob into cmd's stdin",
+        )
         .subcommand_required(false)
         .arg_required_else_help(true)
         .subcommand(
             ClapCommand::new("keygen")
-                .about("Generate an ephemeral X25519 key pair and print the authsu public key"),
+                .about("Generate a temporary public key for auth.susu.dev")
+                .long_about(
+                    "Generates a temporary key pair and prints the public key to give to \
+                     auth.susu.dev. Keys expire after 30 minutes and are deleted after a \
+                     successful 'susu decrypt' unless --keep is passed.",
+                ),
         )
         .subcommand(build_save_cmd())
         .subcommand(build_decrypt_cmd())
@@ -145,7 +161,20 @@ pub fn build_cli() -> ClapCommand {
 
 fn build_save_cmd() -> ClapCommand {
     ClapCommand::new("save")
-        .about("Save a sealed authsu secret for an active ephemeral key and print its blob ID")
+        .about("Save a sealed secret and print a blob ID for 'susu decrypt'")
+        .long_about(
+            "Stores a sealed secret for an active key (created by 'susu keygen', under 30 \
+             minutes old, and not yet used) and prints a blob ID to stdout. Only one blob \
+             can be saved per key, and it expires with the key.",
+        )
+        .after_help(
+            "\
+Examples:
+  BLOB=$(susu save <PUBKEY> <SEALED>)
+  susu decrypt \"$BLOB\" --env API_KEY -- ./deploy.sh
+
+  echo <SEALED> | susu save <PUBKEY> | susu decrypt --stdin -- ./deploy.sh",
+        )
         .arg(
             Arg::new(ARG_PUBLIC_KEY)
                 .value_name("PUBKEY")
@@ -161,7 +190,23 @@ fn build_save_cmd() -> ClapCommand {
 
 fn build_decrypt_cmd() -> ClapCommand {
     ClapCommand::new("decrypt")
-        .about("Decrypt a sealed authsu secret using a stored ephemeral private key")
+        .about("Decrypt a sealed secret or saved blob ID")
+        .long_about(
+            "Decrypts a sealed secret (or a blob ID from 'susu save') using its matching key.\n\n\
+             Without --out, --env, or --stdin, the secret is printed to stdout only in an \
+             interactive terminal; non-interactive callers (such as scripts or agents) must \
+             use one of those flags.\n\n\
+             The key (and any saved blob) is deleted once delivery succeeds unless --keep is \
+             passed. If delivery fails, the key is kept so you can retry.",
+        )
+        .after_help(
+            "\
+Examples:
+  susu decrypt <SEALED>
+  susu decrypt <SEALED> --out ./secret.txt
+  susu decrypt <SEALED> --env API_KEY -- ./deploy.sh
+  susu decrypt <BLOB_ID> --stdin -- ./deploy.sh",
+        )
         .arg(
             Arg::new(ARG_SEALED)
                 .value_name("SEALED_OR_BLOB_ID")
@@ -174,14 +219,14 @@ fn build_decrypt_cmd() -> ClapCommand {
                 .value_name("PATH")
                 .value_parser(clap::value_parser!(PathBuf))
                 .conflicts_with(ARG_COMMAND)
-                .help("Write decrypted secret to PATH (mode 0600) and print only the path"),
+                .help("Write decrypted secret to PATH and print only the path"),
         )
         .arg(
             Arg::new(ARG_FORCE)
                 .long(ARG_FORCE)
                 .action(ArgAction::SetTrue)
                 .requires(ARG_OUT)
-                .help("Allow --out to overwrite an existing file"),
+                .help("Overwrite PATH if it already exists"),
         )
         .arg(
             Arg::new(ARG_ENV)
@@ -189,20 +234,20 @@ fn build_decrypt_cmd() -> ClapCommand {
                 .value_name("VAR")
                 .value_parser(parse_env_var_name)
                 .requires(ARG_COMMAND)
-                .help("Pass decrypted secret to COMMAND via environment variable VAR"),
+                .help("Run COMMAND with the secret in env var VAR (redacted from child output)"),
         )
         .arg(
             Arg::new(ARG_STDIN)
                 .long(ARG_STDIN)
                 .action(ArgAction::SetTrue)
                 .requires(ARG_COMMAND)
-                .help("Pipe decrypted secret to COMMAND's stdin"),
+                .help("Run COMMAND with the secret piped to stdin (redacted from child output)"),
         )
         .arg(
             Arg::new(ARG_KEEP)
                 .long(ARG_KEEP)
                 .action(ArgAction::SetTrue)
-                .help("Keep the ephemeral private key after decryption instead of burning it"),
+                .help("Keep the key (and any saved blob) after decryption instead of deleting it"),
         )
         .arg(
             Arg::new(ARG_COMMAND)
@@ -211,7 +256,7 @@ fn build_decrypt_cmd() -> ClapCommand {
                 .num_args(1..)
                 .value_parser(clap::value_parser!(OsString))
                 .requires(GROUP_SINK)
-                .help("Command to execute with --env or --stdin (precede with '--')"),
+                .help("Command to run with --env or --stdin (precede with '--')"),
         )
         .group(
             ArgGroup::new(GROUP_SINK)
@@ -501,10 +546,21 @@ mod tests {
             ("short_help", &["susu", "-h"], "keygen"),
             ("long_help", &["susu", "--help"], "decrypt"),
             ("long_help_save", &["susu", "--help"], "save"),
+            ("long_help_env", &["susu", "--help"], "SUSU_KEY_DIR"),
             ("short_version", &["susu", "-V"], VERSION),
             ("long_version", &["susu", "--version"], VERSION),
+            (
+                "keygen_help",
+                &["susu", "keygen", "--help"],
+                "auth.susu.dev",
+            ),
             ("save_help", &["susu", "save", "--help"], "PUBKEY"),
             ("decrypt_help", &["susu", "decrypt", "--help"], "--out"),
+            (
+                "decrypt_help_non_tty",
+                &["susu", "decrypt", "--help"],
+                "non-interactive",
+            ),
         ];
 
         for &(name, argv, expected_substr) in cases {

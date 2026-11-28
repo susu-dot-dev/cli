@@ -35,6 +35,7 @@ fn binary_prints_help() {
 
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout).expect("valid utf-8");
+    assert!(stdout.contains("auth.susu.dev"));
     assert!(stdout.contains("keygen"));
     assert!(stdout.contains("save"));
     assert!(stdout.contains("decrypt"));
