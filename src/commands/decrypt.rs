@@ -19,7 +19,7 @@ use zeroize::Zeroizing;
 
 use crate::cli::{DecryptArgs, DecryptSink};
 use crate::commands::sink::{ExecInput, deliver_to_tty, exec_with_secret, write_secret_file};
-use crate::keystore::{KeyId, KeyReader, KeyStoreError};
+use crate::keystore::{BlobId, DecryptStore, KeyId, KeyStoreError};
 use crate::seal::{SealError, SealedSecret};
 
 pub use crate::commands::sink::redact_bytes;
@@ -39,6 +39,13 @@ pub enum DecryptError {
     EmptyInput,
     /// The sealed secret blob could not be parsed.
     InvalidSealed(SealError),
+    /// A saved blob loaded from the key store could not be parsed as a valid sealed secret.
+    CorruptedBlob {
+        /// Identifier of the corrupted saved blob.
+        id: BlobId,
+        /// Underlying parse error.
+        source: SealError,
+    },
     /// Loading keys from the key store failed.
     KeyStore(KeyStoreError),
     /// No active ephemeral keys exist in the key store.
@@ -71,6 +78,9 @@ impl fmt::Display for DecryptError {
         match self {
             Self::EmptyInput => f.write_str("no sealed secret provided"),
             Self::InvalidSealed(err) => write!(f, "invalid sealed secret: {err}"),
+            Self::CorruptedBlob { id, source } => {
+                write!(f, "saved blob '{id}' is corrupted: {source}")
+            }
             Self::KeyStore(err) => err.fmt(f),
             Self::NoActiveKeys => f.write_str(
                 "no active ephemeral keys found (run 'susu keygen' first; ephemeral keys expire after 30 minutes and are burned on use)",
@@ -100,7 +110,7 @@ impl fmt::Display for DecryptError {
 impl std::error::Error for DecryptError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::InvalidSealed(err) => Some(err),
+            Self::InvalidSealed(err) | Self::CorruptedBlob { source: err, .. } => Some(err),
             Self::KeyStore(err) | Self::BurnFailed { source: err } => Some(err),
             Self::Io { source, .. } => Some(source),
             Self::EmptyInput
@@ -121,27 +131,29 @@ impl std::error::Error for DecryptError {
 /// stdout is non-interactive without an explicit sink, or delivery fails.
 pub fn run_decrypt(
     args: &DecryptArgs,
-    store: &dyn KeyReader,
+    store: &dyn DecryptStore,
     stdin_text: Option<&str>,
     stdout_is_tty: bool,
     stdout: &mut dyn io::Write,
     stderr: &mut dyn io::Write,
 ) -> Result<DecryptOutcome, DecryptError> {
-    let raw_sealed = args
+    let raw_input = args
         .sealed
         .as_deref()
         .map_or_else(|| stdin_text.map_or("", str::trim), str::trim);
-    if raw_sealed.is_empty() {
+    if raw_input.is_empty() {
         return Err(DecryptError::EmptyInput);
     }
 
-    let sealed = SealedSecret::parse(raw_sealed).map_err(DecryptError::InvalidSealed)?;
-
+    let input = parse_decrypt_input(raw_input)?;
     if matches!(args.sink, DecryptSink::TtyStdout) && !stdout_is_tty {
         return Err(DecryptError::RefusedNonTtyStdout);
     }
 
-    let (key_id, plaintext) = open_with_store(&sealed, store)?;
+    let (key_id, plaintext) = match input {
+        DecryptInput::Sealed(sealed) => open_with_any_key(&sealed, store)?,
+        DecryptInput::Blob(blob_id) => open_saved_blob(&blob_id, store)?,
+    };
 
     let exit_code = match &args.sink {
         DecryptSink::TtyStdout => {
@@ -187,9 +199,43 @@ pub fn run_decrypt(
     Ok(DecryptOutcome { exit_code })
 }
 
-fn open_with_store(
+enum DecryptInput {
+    Sealed(SealedSecret),
+    Blob(BlobId),
+}
+
+fn parse_decrypt_input(raw_input: &str) -> Result<DecryptInput, DecryptError> {
+    if BlobId::has_prefix(raw_input) {
+        let blob_id = BlobId::parse(raw_input).map_err(DecryptError::KeyStore)?;
+        return Ok(DecryptInput::Blob(blob_id));
+    }
+    let sealed = SealedSecret::parse(raw_input).map_err(DecryptError::InvalidSealed)?;
+    Ok(DecryptInput::Sealed(sealed))
+}
+
+fn open_saved_blob(
+    blob_id: &BlobId,
+    store: &dyn DecryptStore,
+) -> Result<(KeyId, Zeroizing<Vec<u8>>), DecryptError> {
+    let stored_sealed = store.load_blob(blob_id).map_err(DecryptError::KeyStore)?;
+    let sealed = SealedSecret::parse(stored_sealed.trim()).map_err(|source| {
+        DecryptError::CorruptedBlob {
+            id: blob_id.clone(),
+            source,
+        }
+    })?;
+    let key_id = blob_id.key_id().clone();
+    let key = store
+        .load_key(&key_id)
+        .map_err(DecryptError::KeyStore)?
+        .ok_or_else(|| DecryptError::KeyStore(KeyStoreError::KeyNotFound(key_id.clone())))?;
+    let plaintext = sealed.open(&key).map_err(|_| DecryptError::NoMatchingKey)?;
+    Ok((key_id, plaintext))
+}
+
+fn open_with_any_key(
     sealed: &SealedSecret,
-    store: &dyn KeyReader,
+    store: &dyn DecryptStore,
 ) -> Result<(KeyId, Zeroizing<Vec<u8>>), DecryptError> {
     let keys = store.load_active().map_err(DecryptError::KeyStore)?;
     if keys.is_empty() {
@@ -217,13 +263,14 @@ mod tests {
     use tempfile::TempDir;
 
     use crate::cli::ExecCommand;
-    use crate::keystore::StoredKey;
+    use crate::keystore::{BlobReader, KeyReader, StoredKey};
     use crate::seal::{PrivateKey, seal};
 
     use super::*;
 
     struct FakeKeyReader {
         keys: RefCell<Vec<(KeyId, String)>>,
+        blobs: RefCell<Vec<(BlobId, String)>>,
         burned: RefCell<Vec<KeyId>>,
         fail_load: bool,
         fail_burn: bool,
@@ -237,15 +284,26 @@ mod tests {
                 .collect();
             Self {
                 keys: RefCell::new(entries),
+                blobs: RefCell::new(Vec::new()),
                 burned: RefCell::new(Vec::new()),
                 fail_load: false,
                 fail_burn: false,
             }
         }
 
+        fn with_keys_and_blobs(
+            pairs: Vec<(KeyId, PrivateKey)>,
+            blobs: Vec<(BlobId, String)>,
+        ) -> Self {
+            let store = Self::with_keys(pairs);
+            *store.blobs.borrow_mut() = blobs;
+            store
+        }
+
         fn failing_load() -> Self {
             Self {
                 keys: RefCell::new(Vec::new()),
+                blobs: RefCell::new(Vec::new()),
                 burned: RefCell::new(Vec::new()),
                 fail_load: true,
                 fail_burn: false,
@@ -255,6 +313,7 @@ mod tests {
         fn failing_burn(id: KeyId, sk: &PrivateKey) -> Self {
             Self {
                 keys: RefCell::new(vec![(id, sk.to_pkcs8_pem().to_string())]),
+                blobs: RefCell::new(Vec::new()),
                 burned: RefCell::new(Vec::new()),
                 fail_load: false,
                 fail_burn: true,
@@ -291,6 +350,18 @@ mod tests {
             Ok(out)
         }
 
+        fn load_key(&self, id: &KeyId) -> Result<Option<PrivateKey>, KeyStoreError> {
+            if self.fail_load {
+                return Err(KeyStoreError::NoKeyDir);
+            }
+            Ok(self
+                .keys
+                .borrow()
+                .iter()
+                .find(|(k, _)| k == id)
+                .map(|(_, pem)| PrivateKey::from_pkcs8_pem(pem).expect("valid fake pem")))
+        }
+
         fn burn(&self, id: &KeyId) -> Result<(), KeyStoreError> {
             if self.fail_burn {
                 return Err(KeyStoreError::Io {
@@ -301,7 +372,19 @@ mod tests {
             }
             self.burned.borrow_mut().push(id.clone());
             self.keys.borrow_mut().retain(|(k, _)| k != id);
+            self.blobs.borrow_mut().retain(|(b, _)| b.key_id() != id);
             Ok(())
+        }
+    }
+
+    impl BlobReader for FakeKeyReader {
+        fn load_blob(&self, id: &BlobId) -> Result<String, KeyStoreError> {
+            self.blobs
+                .borrow()
+                .iter()
+                .find(|(bid, _)| bid == id)
+                .map(|(_, s)| s.clone())
+                .ok_or_else(|| KeyStoreError::BlobNotFound(id.clone()))
         }
     }
 
@@ -872,5 +955,238 @@ mod tests {
         assert!(e.to_string().contains("cannot unlink"));
         assert!(e.source().is_some());
         assert_ne!(format!("{e:?}"), "");
+    }
+
+    #[test]
+    fn decrypt_by_blob_id_burns_both_key_and_blob_unless_keep_is_set() {
+        let (sk, pk) = PrivateKey::generate();
+        let id = KeyId::from_public_key(&pk);
+        let blob_id = BlobId::from_key_id(id.clone());
+        let sealed = seal(&pk, b"saved-secret").expect("seal");
+        let store = FakeKeyReader::with_keys_and_blobs(
+            vec![(id.clone(), sk)],
+            vec![(blob_id.clone(), sealed)],
+        );
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+
+        // Invalid blob ID (has prefix, invalid key id) fails with InvalidBlobId.
+        let bad_id_err = run_decrypt(
+            &DecryptArgs {
+                sealed: Some("susu:blob:../bad".to_owned()),
+                sink: DecryptSink::TtyStdout,
+                keep_key: false,
+            },
+            &store,
+            None,
+            true,
+            &mut out,
+            &mut err,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            bad_id_err,
+            DecryptError::KeyStore(KeyStoreError::InvalidBlobId)
+        ));
+
+        // Non-TTY stdout refusal happens before burning or removing blob.
+        let e = run_decrypt(
+            &DecryptArgs {
+                sealed: Some(blob_id.to_string()),
+                sink: DecryptSink::TtyStdout,
+                keep_key: false,
+            },
+            &store,
+            None,
+            false,
+            &mut out,
+            &mut err,
+        )
+        .unwrap_err();
+        assert!(matches!(e, DecryptError::RefusedNonTtyStdout));
+        assert!(store.load_blob(&blob_id).is_ok());
+
+        // --keep with non-TTY sink preserves both key and blob.
+        let tmp = TempDir::new().expect("tempdir");
+        let out_path = tmp.path().join("kept.txt");
+        run_decrypt(
+            &DecryptArgs {
+                sealed: Some(blob_id.to_string()),
+                sink: DecryptSink::File {
+                    path: out_path.clone(),
+                    force: false,
+                },
+                keep_key: true,
+            },
+            &store,
+            None,
+            false,
+            &mut out,
+            &mut err,
+        )
+        .expect("decrypt with --keep and --out");
+        assert_eq!(fs::read_to_string(&out_path).expect("read"), "saved-secret");
+        assert!(store.load_blob(&blob_id).is_ok());
+
+        // Without --keep, both key and blob are burned.
+        out.clear();
+        run_decrypt(
+            &DecryptArgs {
+                sealed: Some(blob_id.to_string()),
+                sink: DecryptSink::TtyStdout,
+                keep_key: false,
+            },
+            &store,
+            None,
+            true,
+            &mut out,
+            &mut err,
+        )
+        .expect("decrypt and burn");
+        assert_eq!(store.burned_ids(), vec![id]);
+        assert!(matches!(
+            store.load_blob(&blob_id).unwrap_err(),
+            KeyStoreError::BlobNotFound(_)
+        ));
+    }
+
+    #[test]
+    fn decrypt_by_blob_id_enforces_key_binding_and_handles_store_errors() {
+        let tty = |id: &BlobId| DecryptArgs {
+            sealed: Some(id.to_string()),
+            sink: DecryptSink::TtyStdout,
+            keep_key: false,
+        };
+        let (sk1, pk1) = PrivateKey::generate();
+        let (sk2, pk2) = PrivateKey::generate();
+        let id1 = KeyId::from_public_key(&pk1);
+        let id2 = KeyId::from_public_key(&pk2);
+        let blob1 = BlobId::from_key_id(id1.clone());
+        let blob2 = BlobId::from_key_id(id2.clone());
+
+        // Blob 1 holds ciphertext sealed to key 2: must NOT decrypt with key 2 or burn either key.
+        let sealed_for_2 = seal(&pk2, b"wrong-key-secret").expect("seal for 2");
+        let store = FakeKeyReader::with_keys_and_blobs(
+            vec![(id1.clone(), sk1), (id2.clone(), sk2)],
+            vec![(blob1.clone(), sealed_for_2)],
+        );
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let e = run_decrypt(&tty(&blob1), &store, None, true, &mut out, &mut err).unwrap_err();
+        assert!(matches!(e, DecryptError::NoMatchingKey));
+        assert_eq!(store.burned_ids(), Vec::<KeyId>::new());
+        assert_eq!(store.remaining_ids(), vec![id1, id2]);
+        assert!(store.load_blob(&blob1).is_ok());
+
+        // Missing blob returns BlobNotFound.
+        let e = run_decrypt(&tty(&blob2), &store, None, true, &mut out, &mut err).unwrap_err();
+        assert!(matches!(
+            e,
+            DecryptError::KeyStore(KeyStoreError::BlobNotFound(_))
+        ));
+
+        // Corrupted saved blob returns CorruptedBlob without burning.
+        let corrupt_store = FakeKeyReader::with_keys_and_blobs(
+            vec![],
+            vec![(blob1.clone(), "not-valid-base64!!!".to_owned())],
+        );
+        let e =
+            run_decrypt(&tty(&blob1), &corrupt_store, None, true, &mut out, &mut err).unwrap_err();
+        assert!(matches!(e, DecryptError::CorruptedBlob { .. }));
+        assert!(e.to_string().contains("is corrupted"));
+        assert!(e.source().is_some());
+
+        // Saved blob whose key is absent returns KeyNotFound; load_key I/O error propagates.
+        let (_sk3, pk3) = PrivateKey::generate();
+        let blob3 = BlobId::from_key_id(KeyId::from_public_key(&pk3));
+        let sealed3 = seal(&pk3, b"secret-3").expect("seal 3");
+        let orphan_store =
+            FakeKeyReader::with_keys_and_blobs(vec![], vec![(blob3.clone(), sealed3.clone())]);
+        let e =
+            run_decrypt(&tty(&blob3), &orphan_store, None, true, &mut out, &mut err).unwrap_err();
+        assert!(matches!(
+            e,
+            DecryptError::KeyStore(KeyStoreError::KeyNotFound(_))
+        ));
+
+        let failing_load = FakeKeyReader {
+            fail_load: true,
+            ..FakeKeyReader::with_keys_and_blobs(vec![], vec![(blob3.clone(), sealed3)])
+        };
+        let e =
+            run_decrypt(&tty(&blob3), &failing_load, None, true, &mut out, &mut err).unwrap_err();
+        assert!(matches!(e, DecryptError::KeyStore(KeyStoreError::NoKeyDir)));
+    }
+
+    #[test]
+    fn decrypt_by_blob_id_preserves_on_delivery_failure_and_supports_exec_env() {
+        let (sk, pk) = PrivateKey::generate();
+        let id = KeyId::from_public_key(&pk);
+        let blob_id = BlobId::from_key_id(id.clone());
+        let sealed = seal(&pk, b"secret-3").expect("seal");
+        let ok_store =
+            FakeKeyReader::with_keys_and_blobs(vec![(id, sk)], vec![(blob_id.clone(), sealed)]);
+
+        // Delivery failure (--out exists without --force) preserves BOTH key and blob.
+        let tmp = TempDir::new().expect("tempdir");
+        let existing = tmp.path().join("exists.txt");
+        fs::write(&existing, "keep").expect("write");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let e = run_decrypt(
+            &DecryptArgs {
+                sealed: Some(blob_id.to_string()),
+                sink: DecryptSink::File {
+                    path: existing,
+                    force: false,
+                },
+                keep_key: false,
+            },
+            &ok_store,
+            None,
+            false,
+            &mut out,
+            &mut err,
+        )
+        .unwrap_err();
+        assert!(matches!(e, DecryptError::OutputExists(_)));
+        assert_eq!(ok_store.burned_ids(), Vec::<KeyId>::new());
+        assert!(ok_store.load_blob(&blob_id).is_ok());
+
+        // BlobId with --env sink delivers, redacts, and burns both key and blob.
+        let mut env_out = Vec::new();
+        let mut env_err = Vec::new();
+        let outcome = run_decrypt(
+            &DecryptArgs {
+                sealed: Some(blob_id.to_string()),
+                sink: DecryptSink::ExecEnv {
+                    var: "SAVED_SECRET".to_owned(),
+                    command: ExecCommand::new(
+                        "sh",
+                        vec![
+                            OsString::from("-c"),
+                            OsString::from("echo \"val:$SAVED_SECRET\""),
+                        ],
+                    ),
+                },
+                keep_key: false,
+            },
+            &ok_store,
+            None,
+            false,
+            &mut env_out,
+            &mut env_err,
+        )
+        .expect("exec env with blob id");
+        assert_eq!(outcome.exit_code, ExitCode::SUCCESS);
+        assert_eq!(
+            String::from_utf8(env_out).expect("utf8"),
+            "val:[REDACTED]\n"
+        );
+        assert!(matches!(
+            ok_store.load_blob(&blob_id).unwrap_err(),
+            KeyStoreError::BlobNotFound(_)
+        ));
     }
 }

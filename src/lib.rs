@@ -23,14 +23,15 @@ use std::process::ExitCode;
 use crate::cli::{CliAction, Command, ParseError};
 use crate::commands::decrypt::{DecryptError, run_decrypt};
 use crate::commands::keygen::{KeygenError, run_keygen};
+use crate::commands::save::{SaveError, run_save};
 use crate::io_util::{BoundedReadError, read_bounded_to_string};
 use crate::keystore::{FsKeyStore, KeyStore, KeyStoreError, resolve_key_dir};
 
 /// Maximum sealed-secret input size read from stdin (1 MiB).
 ///
 /// Prevents unbounded memory allocation if a caller accidentally pipes a huge file
-/// into `susu decrypt`.
-pub const MAX_SEALED_INPUT_BYTES: usize = 1024 * 1024;
+/// into `susu save` or `susu decrypt`.
+pub const MAX_SEALED_INPUT_BYTES: usize = keystore::MAX_BLOB_FILE_BYTES;
 
 /// Runtime I/O and environment boundaries injected into [`dispatch`].
 pub struct Runtime<'a> {
@@ -109,6 +110,7 @@ enum CliError {
     Parse(ParseError),
     KeyDir(KeyStoreError),
     Keygen(KeygenError),
+    Save(SaveError),
     Decrypt(DecryptError),
     Stdin(BoundedReadError),
     Stdout(io::Error),
@@ -120,6 +122,7 @@ impl CliError {
             Self::Parse(_) => ExitCode::from(2),
             Self::KeyDir(_)
             | Self::Keygen(_)
+            | Self::Save(_)
             | Self::Decrypt(_)
             | Self::Stdin(_)
             | Self::Stdout(_) => ExitCode::FAILURE,
@@ -133,6 +136,7 @@ impl fmt::Display for CliError {
             Self::Parse(err) => err.fmt(f),
             Self::KeyDir(err) => err.fmt(f),
             Self::Keygen(err) => err.fmt(f),
+            Self::Save(err) => err.fmt(f),
             Self::Decrypt(err) => err.fmt(f),
             Self::Stdin(err) => write!(f, "failed to read sealed secret from stdin: {err}"),
             Self::Stdout(err) => err.fmt(f),
@@ -146,6 +150,7 @@ impl std::error::Error for CliError {
             Self::Parse(err) => Some(err),
             Self::KeyDir(err) => Some(err),
             Self::Keygen(err) => Some(err),
+            Self::Save(err) => Some(err),
             Self::Decrypt(err) => Some(err),
             Self::Stdin(err) => Some(err),
             Self::Stdout(err) => Some(err),
@@ -229,15 +234,14 @@ fn dispatch_inner(cmd: &Command, rt: &mut Runtime<'_>) -> Result<ExitCode, CliEr
             writeln!(rt.stdout, "{public_key}").map_err(CliError::Stdout)?;
             Ok(ExitCode::SUCCESS)
         }
+        Command::Save(args) => {
+            let stdin_buf = read_optional_stdin(args.sealed.is_none(), rt.stdin)?;
+            let blob_id = run_save(args, rt.store, stdin_buf.as_deref()).map_err(CliError::Save)?;
+            writeln!(rt.stdout, "{blob_id}").map_err(CliError::Stdout)?;
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Decrypt(args) => {
-            let stdin_buf = if args.sealed.is_none() {
-                Some(
-                    read_bounded_to_string(rt.stdin, MAX_SEALED_INPUT_BYTES)
-                        .map_err(CliError::Stdin)?,
-                )
-            } else {
-                None
-            };
+            let stdin_buf = read_optional_stdin(args.sealed.is_none(), rt.stdin)?;
 
             let outcome = run_decrypt(
                 args,
@@ -253,13 +257,28 @@ fn dispatch_inner(cmd: &Command, rt: &mut Runtime<'_>) -> Result<ExitCode, CliEr
     }
 }
 
+fn read_optional_stdin(
+    should_read: bool,
+    stdin: &mut dyn Read,
+) -> Result<Option<String>, CliError> {
+    if should_read {
+        read_bounded_to_string(stdin, MAX_SEALED_INPUT_BYTES)
+            .map(Some)
+            .map_err(CliError::Stdin)
+    } else {
+        Ok(None)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io;
 
     use tempfile::TempDir;
 
-    use crate::keystore::{KeyId, KeyReader, KeyStoreError, KeyWriter, StoredKey};
+    use crate::keystore::{
+        BlobId, BlobReader, BlobWriter, KeyId, KeyReader, KeyStoreError, KeyWriter, StoredKey,
+    };
     use crate::seal::{PrivateKey, PublicKey, seal};
 
     use super::*;
@@ -296,12 +315,28 @@ mod tests {
         }
     }
 
+    impl BlobWriter for FailingKeyStore {
+        fn save_blob(&self, _key_id: &KeyId, _sealed: &str) -> Result<BlobId, KeyStoreError> {
+            Err(KeyStoreError::NoKeyDir)
+        }
+    }
+
     impl KeyReader for FailingKeyStore {
         fn load_active(&self) -> Result<Vec<StoredKey>, KeyStoreError> {
             Err(KeyStoreError::NoKeyDir)
         }
 
+        fn load_key(&self, _id: &KeyId) -> Result<Option<PrivateKey>, KeyStoreError> {
+            Err(KeyStoreError::NoKeyDir)
+        }
+
         fn burn(&self, _id: &KeyId) -> Result<(), KeyStoreError> {
+            Err(KeyStoreError::NoKeyDir)
+        }
+    }
+
+    impl BlobReader for FailingKeyStore {
+        fn load_blob(&self, _id: &BlobId) -> Result<String, KeyStoreError> {
             Err(KeyStoreError::NoKeyDir)
         }
     }
@@ -452,28 +487,37 @@ mod tests {
     #[test]
     fn dispatch_rejects_oversized_stdin() {
         let store = FailingKeyStore;
-        let _ = store.burn(&KeyId::parse("k").expect("id"));
-        let mut oversized = io::repeat(b'A');
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        let mut rt = Runtime {
-            store: &store,
-            stdin: &mut oversized,
-            stdout: &mut out,
-            stderr: &mut err,
-            stdout_is_tty: false,
-        };
-        let cmd = Command::Decrypt(cli::DecryptArgs {
-            sealed: None,
-            sink: cli::DecryptSink::TtyStdout,
-            keep_key: false,
-        });
-        assert_eq!(dispatch(&cmd, &mut rt), ExitCode::FAILURE);
-        assert!(
-            String::from_utf8(err)
-                .expect("utf8")
-                .contains("exceeds maximum allowed size")
-        );
+        let id = KeyId::parse("k").expect("id");
+        let _ = store.burn(&id);
+        let _ = store.load_key(&id);
+        for cmd in [
+            Command::Decrypt(cli::DecryptArgs {
+                sealed: None,
+                sink: cli::DecryptSink::TtyStdout,
+                keep_key: false,
+            }),
+            Command::Save(cli::SaveArgs {
+                public_key: "ignored".to_owned(),
+                sealed: None,
+            }),
+        ] {
+            let mut oversized = io::repeat(b'A');
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let mut rt = Runtime {
+                store: &store,
+                stdin: &mut oversized,
+                stdout: &mut out,
+                stderr: &mut err,
+                stdout_is_tty: false,
+            };
+            assert_eq!(dispatch(&cmd, &mut rt), ExitCode::FAILURE);
+            assert!(
+                String::from_utf8(err)
+                    .expect("utf8")
+                    .contains("exceeds maximum allowed size")
+            );
+        }
     }
 
     #[test]
@@ -574,6 +618,7 @@ mod tests {
             }),
             CliError::KeyDir(KeyStoreError::NoKeyDir),
             CliError::Keygen(KeygenError::Store(KeyStoreError::NoKeyDir)),
+            CliError::Save(SaveError::EmptyInput),
             CliError::Decrypt(DecryptError::EmptyInput),
             CliError::Stdin(BoundedReadError::InvalidUtf8),
             CliError::Stdout(io::Error::other("broken")),
@@ -582,5 +627,150 @@ mod tests {
             assert!(err.source().is_some());
             assert_ne!(err.to_string(), "");
         }
+    }
+
+    #[test]
+    fn save_and_decrypt_dispatch_roundtrip_and_error_paths() {
+        let tmp = TempDir::new().expect("tempdir");
+        let key_dir = tmp.path().join("keys");
+        let store = FsKeyStore::new(key_dir);
+        let (sk, pk) = PrivateKey::generate();
+        store.store(&pk, &sk).expect("store");
+        let pub_str = pk.encode_recipient();
+        let sealed = seal(&pk, b"via-save-dispatch").expect("seal");
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut stdin = io::Cursor::new(sealed.as_bytes());
+        let mut rt = Runtime {
+            store: &store,
+            stdin: &mut stdin,
+            stdout: &mut out,
+            stderr: &mut err,
+            stdout_is_tty: false,
+        };
+        let save_cmd = Command::Save(cli::SaveArgs {
+            public_key: pub_str.clone(),
+            sealed: None,
+        });
+        assert_eq!(dispatch(&save_cmd, &mut rt), ExitCode::SUCCESS);
+        let blob_id = String::from_utf8(out).expect("utf8").trim().to_owned();
+        assert_eq!(blob_id, format!("susu:blob:{pub_str}"));
+
+        // Decrypt using blob_id via stdin.
+        let mut out2 = Vec::new();
+        let mut err2 = Vec::new();
+        let mut stdin2 = io::Cursor::new(blob_id.as_bytes());
+        let mut rt2 = Runtime {
+            store: &store,
+            stdin: &mut stdin2,
+            stdout: &mut out2,
+            stderr: &mut err2,
+            stdout_is_tty: true,
+        };
+        let dec_cmd = Command::Decrypt(cli::DecryptArgs {
+            sealed: None,
+            sink: cli::DecryptSink::TtyStdout,
+            keep_key: false,
+        });
+        assert_eq!(dispatch(&dec_cmd, &mut rt2), ExitCode::SUCCESS);
+        assert_eq!(out2, b"via-save-dispatch\n");
+    }
+
+    #[test]
+    fn save_and_decrypt_dispatch_error_paths() {
+        let tmp = TempDir::new().expect("tempdir");
+        let key_dir = tmp.path().join("keys");
+        let store = FsKeyStore::new(key_dir);
+        let (_sk, pk) = PrivateKey::generate();
+        let pub_str = pk.encode_recipient();
+        let save_cmd = Command::Save(cli::SaveArgs {
+            public_key: pub_str,
+            sealed: None,
+        });
+
+        // Failing stdin and failing stdout on Save.
+        let mut bad_in = FailingReader;
+        let mut out3 = Vec::new();
+        let mut err3 = Vec::new();
+        let mut rt3 = Runtime {
+            store: &store,
+            stdin: &mut bad_in,
+            stdout: &mut out3,
+            stderr: &mut err3,
+            stdout_is_tty: false,
+        };
+        assert_eq!(dispatch(&save_cmd, &mut rt3), ExitCode::FAILURE);
+        assert!(
+            String::from_utf8(err3)
+                .expect("utf8")
+                .contains("stdin broken")
+        );
+
+        let (_sk2, pk2) = PrivateKey::generate();
+        let pub_str2 = pk2.encode_recipient();
+        let sealed2 = seal(&pk2, b"x").expect("seal");
+        let mut empty_in = io::empty();
+        let mut bad_out = FailingWriter;
+        let mut err4 = Vec::new();
+        let fail_store = FailingKeyStore;
+        let mut rt4 = Runtime {
+            store: &fail_store,
+            stdin: &mut empty_in,
+            stdout: &mut bad_out,
+            stderr: &mut err4,
+            stdout_is_tty: false,
+        };
+        let save_arg_cmd = Command::Save(cli::SaveArgs {
+            public_key: pub_str2.clone(),
+            sealed: Some(sealed2),
+        });
+        assert_eq!(dispatch(&save_arg_cmd, &mut rt4), ExitCode::FAILURE);
+        assert!(
+            String::from_utf8(err4)
+                .expect("utf8")
+                .contains("SUSU_KEY_DIR")
+        );
+
+        let mut err4b = Vec::new();
+        let mut rt4b = Runtime {
+            store: &fail_store,
+            stdin: &mut empty_in,
+            stdout: &mut bad_out,
+            stderr: &mut err4b,
+            stdout_is_tty: true,
+        };
+        let dec_blob_cmd = Command::Decrypt(cli::DecryptArgs {
+            sealed: Some(format!("susu:blob:{pub_str2}")),
+            sink: cli::DecryptSink::TtyStdout,
+            keep_key: false,
+        });
+        assert_eq!(dispatch(&dec_blob_cmd, &mut rt4b), ExitCode::FAILURE);
+        assert!(
+            String::from_utf8(err4b)
+                .expect("utf8")
+                .contains("SUSU_KEY_DIR")
+        );
+
+        // Stdout failure after successful save.
+        let (sk3, pk3) = PrivateKey::generate();
+        store.store(&pk3, &sk3).expect("store3");
+        let pub_str3 = pk3.encode_recipient();
+        let sealed3 = seal(&pk3, b"y").expect("seal3");
+        let mut empty_in2 = io::empty();
+        let mut bad_out2 = FailingWriter;
+        let mut err5 = Vec::new();
+        let mut rt5 = Runtime {
+            store: &store,
+            stdin: &mut empty_in2,
+            stdout: &mut bad_out2,
+            stderr: &mut err5,
+            stdout_is_tty: false,
+        };
+        let save_arg_cmd2 = Command::Save(cli::SaveArgs {
+            public_key: pub_str3,
+            sealed: Some(sealed3),
+        });
+        assert_eq!(dispatch(&save_arg_cmd2, &mut rt5), ExitCode::FAILURE);
     }
 }
