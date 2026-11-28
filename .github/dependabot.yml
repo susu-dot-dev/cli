@@ -1,0 +1,23 @@
+# Automated dependency update PRs.
+#
+# Weekly and grouped to limit PR noise: one PR per ecosystem per week.
+# Security updates are opened immediately and are not delayed by grouping.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      cargo-dependencies:
+        patterns: ["*"]
+
+  # Keeps full-SHA pins in .github/workflows current. Dependabot rewrites
+  # both the SHA and the trailing "# vX.Y.Z" comment together.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      github-actions:
+        patterns: ["*"]
