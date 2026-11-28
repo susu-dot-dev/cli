@@ -36,6 +36,7 @@ fn binary_prints_help() {
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout).expect("valid utf-8");
     assert!(stdout.contains("keygen"));
+    assert!(stdout.contains("save"));
     assert!(stdout.contains("decrypt"));
 }
 
@@ -223,5 +224,111 @@ fn binary_decrypt_keep_force_and_stdin_sink() {
     assert_eq!(
         String::from_utf8(output.stdout).expect("utf8"),
         "[REDACTED]"
+    );
+}
+
+#[test]
+fn binary_save_and_decrypt_blob_id_one_time_and_keep() {
+    let tmp = TempDir::new().expect("tempdir");
+    let key_dir = tmp.path().join("keys");
+
+    let keygen = susu_bin()
+        .arg("keygen")
+        .env("SUSU_KEY_DIR", &key_dir)
+        .output()
+        .expect("run keygen");
+    assert!(keygen.status.success());
+    let pubkey_str = String::from_utf8(keygen.stdout)
+        .expect("utf8")
+        .trim()
+        .to_owned();
+    let pk = PublicKey::decode_recipient(&pubkey_str).expect("valid recipient");
+
+    let secret = "susu_saved_blob_secret";
+    let sealed = seal(&pk, secret.as_bytes()).expect("seal");
+
+    // 1. Save sealed blob via stdin -> prints opaque blob_id.
+    let mut save_child = susu_bin()
+        .args(["save", &pubkey_str])
+        .env("SUSU_KEY_DIR", &key_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn save");
+    save_child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(sealed.as_bytes())
+        .expect("write stdin");
+    let save_out = save_child.wait_with_output().expect("wait save");
+    assert!(save_out.status.success());
+    let blob_id = String::from_utf8(save_out.stdout)
+        .expect("utf8")
+        .trim()
+        .to_owned();
+    assert_eq!(blob_id, format!("susu:blob:{pubkey_str}"));
+    #[cfg(unix)]
+    {
+        let blobs_dir_mode = fs::metadata(key_dir.join("blobs"))
+            .expect("blobs meta")
+            .mode()
+            & 0o777;
+        assert_eq!(blobs_dir_mode, 0o700);
+        let blob_file_mode =
+            fs::metadata(key_dir.join("blobs").join(format!("{pubkey_str}.sealed")))
+                .expect("blob file meta")
+                .mode()
+                & 0o777;
+        assert_eq!(blob_file_mode, 0o600);
+    }
+
+    // 2. Duplicate save for the same key fails.
+    let dup = susu_bin()
+        .args(["save", &pubkey_str, &sealed])
+        .env("SUSU_KEY_DIR", &key_dir)
+        .output()
+        .expect("run dup save");
+    assert!(!dup.status.success());
+    assert!(
+        String::from_utf8(dup.stderr)
+            .expect("utf8")
+            .contains("already saved")
+    );
+
+    // 3. Decrypt with --keep preserves both key and blob.
+    let out_file = tmp.path().join("saved_out.txt");
+    let keep_dec = susu_bin()
+        .args(["decrypt", &blob_id, "--keep", "--out"])
+        .arg(&out_file)
+        .env("SUSU_KEY_DIR", &key_dir)
+        .output()
+        .expect("run decrypt --keep");
+    assert!(keep_dec.status.success());
+    assert_eq!(fs::read_to_string(&out_file).expect("read"), secret);
+
+    // 4. Final decrypt without --keep burns both key and blob.
+    let final_dec = susu_bin()
+        .args(["decrypt", &blob_id, "--out"])
+        .arg(&out_file)
+        .arg("--force")
+        .env("SUSU_KEY_DIR", &key_dir)
+        .output()
+        .expect("run final decrypt");
+    assert!(final_dec.status.success());
+
+    // 5. Reusing blob_id now fails with not found.
+    let replay = susu_bin()
+        .args(["decrypt", &blob_id, "--out"])
+        .arg(tmp.path().join("replay.txt"))
+        .env("SUSU_KEY_DIR", &key_dir)
+        .output()
+        .expect("run replay");
+    assert!(!replay.status.success());
+    assert!(
+        String::from_utf8(replay.stderr)
+            .expect("utf8")
+            .contains("not found")
     );
 }

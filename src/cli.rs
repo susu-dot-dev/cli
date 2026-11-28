@@ -13,6 +13,7 @@ const NAME: &str = env!("CARGO_PKG_NAME");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DESCRIPTION: &str = env!("CARGO_PKG_DESCRIPTION");
 
+const ARG_PUBLIC_KEY: &str = "public-key";
 const ARG_SEALED: &str = "sealed";
 const ARG_OUT: &str = "out";
 const ARG_FORCE: &str = "force";
@@ -36,8 +37,19 @@ pub enum CliAction {
 pub enum Command {
     /// Generate an ephemeral X25519 key pair and print the `authsu` public key.
     Keygen,
+    /// Save a sealed `authsu` secret for a stored ephemeral key and print its blob ID.
+    Save(SaveArgs),
     /// Decrypt a sealed `authsu` secret using a stored ephemeral private key.
     Decrypt(DecryptArgs),
+}
+
+/// Parsed arguments for `susu save`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveArgs {
+    /// Recipient public key returned by `susu keygen`.
+    pub public_key: String,
+    /// Sealed secret token, or `None` when it should be read from stdin.
+    pub sealed: Option<String>,
 }
 
 /// Non-empty child command specification (`program` plus optional `args`).
@@ -127,7 +139,24 @@ pub fn build_cli() -> ClapCommand {
             ClapCommand::new("keygen")
                 .about("Generate an ephemeral X25519 key pair and print the authsu public key"),
         )
+        .subcommand(build_save_cmd())
         .subcommand(build_decrypt_cmd())
+}
+
+fn build_save_cmd() -> ClapCommand {
+    ClapCommand::new("save")
+        .about("Save a sealed authsu secret for an active ephemeral key and print its blob ID")
+        .arg(
+            Arg::new(ARG_PUBLIC_KEY)
+                .value_name("PUBKEY")
+                .required(true)
+                .help("Recipient public key returned by 'susu keygen'"),
+        )
+        .arg(
+            Arg::new(ARG_SEALED)
+                .value_name("SEALED")
+                .help("Sealed secret blob (reads from stdin if omitted or '-')"),
+        )
 }
 
 fn build_decrypt_cmd() -> ClapCommand {
@@ -135,8 +164,8 @@ fn build_decrypt_cmd() -> ClapCommand {
         .about("Decrypt a sealed authsu secret using a stored ephemeral private key")
         .arg(
             Arg::new(ARG_SEALED)
-                .value_name("SEALED")
-                .help("Sealed secret blob (reads from stdin if omitted or '-')"),
+                .value_name("SEALED_OR_BLOB_ID")
+                .help("Sealed secret blob or saved blob ID (reads from stdin if omitted or '-')"),
         )
         .arg(
             Arg::new(ARG_OUT)
@@ -233,6 +262,7 @@ where
 fn dispatch_subcommand(sub: Option<(&str, &clap::ArgMatches)>) -> Result<CliAction, ParseError> {
     match sub {
         Some(("keygen", _)) => Ok(CliAction::Run(Command::Keygen)),
+        Some(("save", sub_matches)) => Ok(CliAction::Run(Command::Save(parse_save(sub_matches)))),
         Some(("decrypt", sub_matches)) => {
             Ok(CliAction::Run(Command::Decrypt(parse_decrypt(sub_matches))))
         }
@@ -240,6 +270,18 @@ fn dispatch_subcommand(sub: Option<(&str, &clap::ArgMatches)>) -> Result<CliActi
             message: "error: unhandled subcommand\n".to_owned(),
         }),
     }
+}
+
+fn parse_save(sub: &clap::ArgMatches) -> SaveArgs {
+    let public_key = sub
+        .get_one::<String>(ARG_PUBLIC_KEY)
+        .cloned()
+        .unwrap_or_default();
+    let sealed = sub
+        .get_one::<String>(ARG_SEALED)
+        .filter(|s| s.as_str() != "-")
+        .cloned();
+    SaveArgs { public_key, sealed }
 }
 
 fn parse_decrypt(sub: &clap::ArgMatches) -> DecryptArgs {
@@ -301,12 +343,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_valid_keygen_and_tty_decrypt_table() {
+    fn parse_valid_commands_table() {
         let cases: Vec<(&str, Vec<&str>, CliAction)> = vec![
             (
                 "keygen",
                 vec!["susu", "keygen"],
                 CliAction::Run(Command::Keygen),
+            ),
+            (
+                "save_positional_sealed",
+                vec!["susu", "save", "PUBKEY", "BLOB"],
+                CliAction::Run(Command::Save(SaveArgs {
+                    public_key: "PUBKEY".to_owned(),
+                    sealed: Some("BLOB".to_owned()),
+                })),
+            ),
+            (
+                "save_omitted_reads_stdin",
+                vec!["susu", "save", "PUBKEY"],
+                CliAction::Run(Command::Save(SaveArgs {
+                    public_key: "PUBKEY".to_owned(),
+                    sealed: None,
+                })),
+            ),
+            (
+                "save_dash_reads_stdin",
+                vec!["susu", "save", "PUBKEY", "-"],
+                CliAction::Run(Command::Save(SaveArgs {
+                    public_key: "PUBKEY".to_owned(),
+                    sealed: None,
+                })),
             ),
             (
                 "decrypt_positional_tty",
@@ -434,8 +500,10 @@ mod tests {
             ("no_args", &["susu"], "Usage: susu"),
             ("short_help", &["susu", "-h"], "keygen"),
             ("long_help", &["susu", "--help"], "decrypt"),
+            ("long_help_save", &["susu", "--help"], "save"),
             ("short_version", &["susu", "-V"], VERSION),
             ("long_version", &["susu", "--version"], VERSION),
+            ("save_help", &["susu", "save", "--help"], "PUBKEY"),
             ("decrypt_help", &["susu", "decrypt", "--help"], "--out"),
         ];
 
@@ -467,6 +535,17 @@ mod tests {
                 "keygen_rejects_suite_override",
                 &["susu", "keygen", "--suite", "0"],
                 "--suite",
+            ),
+            ("save_missing_pubkey", &["susu", "save"], "PUBKEY"),
+            (
+                "save_extra_positional",
+                &["susu", "save", "PUBKEY", "BLOB", "EXTRA"],
+                "EXTRA",
+            ),
+            (
+                "save_unknown_flag",
+                &["susu", "save", "PUBKEY", "--bogus"],
+                "--bogus",
             ),
             (
                 "force_without_out",
