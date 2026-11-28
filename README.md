@@ -1,21 +1,43 @@
-# susu CLI
+# susu
 
-CLI companion to interact with susu.
+CLI companion to interact with `susu` / `authsu`.
+
+## Usage
+
+### Pairing with the `authsu` MCP server
+
+`authsu`'s MCP server never returns secrets (such as invitation codes or agent API keys) in plaintext—it seals them using HPKE (`SuiteX25519`) to a caller-supplied public key so secrets never pass through LLM inference or provider logs.
+
+1. Generate an ephemeral X25519 key pair (stored locally with `0600` permissions, 30-minute TTL):
+
+   ```bash
+   susu keygen
+   # prints the 44-character base64url publicKey
+   ```
+
+2. Pass that `publicKey` to the `authsu` MCP tool (e.g., `create_invitation`), which returns a `sealed` blob.
+
+3. Decrypt locally without exposing plaintext to LLM stdout:
+
+   ```bash
+   # Write to a 0600 file and print only the path
+   susu decrypt <sealed> --out ./invite.txt
+
+   # Pass directly to a child process's environment (never hits disk; echoes are redacted)
+   susu decrypt <sealed> --env SUSU_API_KEY -- sh -c 'curl -H "Authorization: Bearer $SUSU_API_KEY" ...'
+
+   # Pipe directly to a child process's stdin (e.g., clipboard or secret manager)
+   susu decrypt <sealed> --stdin -- wrangler secret put SUSU_API_KEY
+
+   # Or run directly in your own interactive terminal (refused if stdout is piped)
+   susu decrypt <sealed>
+   ```
+
+Ephemeral private keys are burned automatically once delivery succeeds (pass `--keep` to retain until TTL expiry).
 
 ## Development
 
-All developer and CI tasks go through `Makefile` (run `make help` to list them):
-
-| Command | Purpose |
-|---|---|
-| `make check` | Pre-commit gate: `rustfmt`, strict `clippy`, `rustdoc`, tests, and 100% coverage |
-| `make ci` | Full local equivalent of CI (`check` + `cargo audit`) |
-| `make fmt` | Format Rust code |
-| `make coverage-html` | Generate an HTML coverage report in `target/coverage/html` |
-| `make audit` | Check `Cargo.lock` for vulnerabilities, unmaintained, unsound, and yanked crates |
-| `make build` | Build the release binary |
-
-## Automation
-
-- **Dependency update PRs**: [`.github/dependabot.yml`](.github/dependabot.yml) opens weekly grouped PRs for Cargo crates and GitHub Actions (and immediate PRs for security updates).
-- **Unmaintained & vulnerable crate alerts**: [`.github/workflows/scheduled.yml`](.github/workflows/scheduled.yml) runs `cargo audit --deny warnings` on a weekly schedule (and on manual dispatch), opening or updating a GitHub Issue whenever a dependency is flagged as unmaintained, unsound, yanked, or vulnerable.
+```bash
+make check   # fmt, clippy, rustdoc, unit + integration tests, 100% coverage
+make ci      # check + cargo audit
+```

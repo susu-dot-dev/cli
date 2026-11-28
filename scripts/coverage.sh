@@ -78,7 +78,7 @@ for obj in "${OBJECTS[@]}"; do
     OBJECT_ARGS+=(-object "$obj")
 done
 
-IGNORE_REGEX='(/\.cargo/|/rustc/|/tests/)'
+IGNORE_REGEX='(/\.cargo/|/\.rustup/|/rustc/|/tests/)'
 
 echo ""
 "$LLVM_COV" report \

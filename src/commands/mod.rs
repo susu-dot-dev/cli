@@ -1,0 +1,5 @@
+//! Command implementations decoupled from CLI parsing and process globals.
+
+pub mod decrypt;
+pub mod keygen;
+mod sink;
