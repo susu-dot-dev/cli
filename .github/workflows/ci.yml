@@ -1,0 +1,81 @@
+# CI runs the same `make` targets a developer runs locally (`make ci`).
+# Supply-chain rules:
+#   - Only first-party actions/* pinned to a full commit SHA.
+#   - Read-only GITHUB_TOKEN, no secrets, no deploy step.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Format, Clippy & Docs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Ensure Rust toolchain components
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add rustfmt clippy
+      - run: make fmt-check lint doc
+
+  test:
+    name: Tests & 100% Coverage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Ensure Rust toolchain and llvm-tools
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add llvm-tools
+      - run: make test coverage
+
+  audit:
+    name: Dependency Audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install cargo-audit
+        run: cargo install --locked cargo-audit --version 0.23.0
+      - run: make audit
+
+  # Single required status check for branch protection on `main`.
+  ci:
+    name: CI
+    if: always()
+    needs: [lint, test, audit]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require every job to succeed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "results: $RESULTS"
+          [ -n "$RESULTS" ] || { echo "::error::no job results"; exit 1; }
+          for r in $RESULTS; do
+            if [ "$r" != "success" ]; then
+              echo "::error::a required job finished with result: $r"
+              exit 1
+            fi
+          done

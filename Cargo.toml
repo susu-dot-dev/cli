@@ -2,5 +2,45 @@
 name = "susu"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.100.0"
+description = "CLI companion to interact with susu"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/susu-dot-dev/cli"
+keywords = ["cli", "susu"]
+categories = ["command-line-utilities"]
 
 [dependencies]
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = "symbols"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+unused_lifetimes = "warn"
+unused_macro_rules = "warn"
+unused_qualifications = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+cargo = { level = "warn", priority = -1 }
+
+# High-signal restriction lints for reliable, testable CLI code.
+dbg_macro = "warn"
+exit = "warn"
+expect_used = "warn"
+panic = "warn"
+print_stderr = "warn"
+print_stdout = "warn"
+todo = "warn"
+undocumented_unsafe_blocks = "warn"
+unimplemented = "warn"
+unwrap_used = "warn"

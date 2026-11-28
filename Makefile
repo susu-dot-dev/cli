@@ -1,0 +1,67 @@
+# susu CLI developer commands. Run `make help`.
+
+SHELL := /bin/bash
+.DEFAULT_GOAL := help
+
+.PHONY: help
+help: ## Show this help
+	@awk 'BEGIN{FS=":.*## "} /^[a-zA-Z0-9_-]+:.*## /{printf "  \033[1m%-16s\033[0m %s\n",$$1,$$2}' $(MAKEFILE_LIST)
+
+# ---- quality ----------------------------------------------------------------
+
+.PHONY: fmt
+fmt: ## Format Rust code with rustfmt
+	cargo fmt --all
+
+.PHONY: fmt-check
+fmt-check: ## Fail if Rust code is not rustfmt-clean
+	cargo fmt --all -- --check
+
+.PHONY: lint
+lint: ## Run Clippy across all targets and features, denying all warnings
+	cargo clippy --all-targets --all-features -- -D warnings
+
+.PHONY: doc
+doc: ## Build rustdoc and fail on any doc warnings
+	RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items
+
+# ---- tests & coverage -------------------------------------------------------
+
+.PHONY: test
+test: ## Run all unit, integration, and doc tests
+	cargo test --all-targets --all-features
+	cargo test --doc
+
+.PHONY: coverage
+coverage: ## Run tests and enforce 100% line, function, and region coverage
+	./scripts/coverage.sh
+
+.PHONY: coverage-html
+coverage-html: ## Generate HTML coverage report in target/coverage/html
+	./scripts/coverage.sh --html
+
+# ---- supply chain & advisories ----------------------------------------------
+
+.PHONY: audit
+audit: ## Audit Cargo.lock for vulnerabilities, unmaintained, unsound, and yanked crates
+	cargo audit --deny warnings
+
+.PHONY: deny
+deny: ## Run cargo-deny (advisories, licenses, bans, sources) if installed
+	cargo deny check
+
+# ---- aggregate --------------------------------------------------------------
+
+.PHONY: check
+check: fmt-check lint doc test coverage ## Fast pre-commit gate (fmt, clippy, doc, tests, 100% coverage)
+
+.PHONY: ci
+ci: check audit ## Full local equivalent of CI
+
+.PHONY: build
+build: ## Build release binary
+	cargo build --release --locked
+
+.PHONY: clean
+clean: ## Remove build and coverage artifacts
+	cargo clean

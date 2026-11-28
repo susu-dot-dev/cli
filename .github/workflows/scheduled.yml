@@ -1,0 +1,78 @@
+# Scheduled RustSec audit: catches newly published vulnerabilities, unmaintained
+# crates, unsound crates, and yanked crates even when no code changes occur.
+#
+# When an issue is detected:
+#   1. Opens (or updates) a deduplicated GitHub Issue so maintainers are notified.
+#   2. Fails the workflow run so GitHub Actions notifications fire as well.
+name: Scheduled crate audit
+
+on:
+  schedule:
+    # Mondays 06:23 UTC; off-the-hour minute avoids the scheduler rush.
+    - cron: "23 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  audit:
+    name: RustSec & unmaintained crate check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install cargo-audit
+        run: cargo install --locked cargo-audit --version 0.23.0
+      - name: Audit dependencies and notify on failure
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set +e
+          OUTPUT="$(cargo audit --deny warnings 2>&1)"
+          STATUS=$?
+          set -e
+
+          printf '%s\n' "$OUTPUT"
+          {
+            echo "## cargo audit report"
+            echo ""
+            echo '```'
+            printf '%s\n' "$OUTPUT"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$STATUS" -eq 0 ]; then
+            exit 0
+          fi
+
+          TITLE="Dependency audit alert: vulnerable or unmaintained crate detected"
+          BODY="$(cat <<EOF
+          The scheduled \`cargo audit --deny warnings\` check detected one or more RustSec advisories (security vulnerability, unmaintained crate, unsound crate, or yanked crate).
+
+          Workflow run: $RUN_URL
+
+          \`\`\`
+          $OUTPUT
+          \`\`\`
+          EOF
+          )"
+
+          EXISTING="$(gh issue list \
+            --state open \
+            --search "\"$TITLE\" in:title" \
+            --json number,title \
+            --jq ".[] | select(.title == \"$TITLE\") | .number" \
+            | head -n 1)"
+
+          if [ -n "$EXISTING" ]; then
+            gh issue comment "$EXISTING" --body "$BODY"
+          else
+            gh issue create --title "$TITLE" --body "$BODY"
+          fi
+
+          exit "$STATUS"
