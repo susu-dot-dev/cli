@@ -6,26 +6,45 @@
 //! - [`seal`] implements `authsu`'s HPKE (`SuiteX25519`) wire format and PKCS#8 PEM
 //!   key serialization with zero I/O.
 //! - [`keystore`] manages ephemeral `0600` private keys with 30-minute lazy TTL reaping.
+//! - [`approval`] is the pure loopback protocol between `susu approve` and the
+//!   approval page; [`loopback`] is its production I/O (server, browser, clock).
 //! - [`commands`] contains the library logic for each subcommand, decoupled from stdio
 //!   and process globals so every code path and failure mode is unit-testable.
 
+pub mod approval;
 pub mod cli;
 pub mod commands;
 pub mod io_util;
 pub mod keystore;
+pub mod loopback;
 pub mod seal;
+
+/// Origin of the approval site that `susu approve` sends the browser to.
+///
+/// Fixed at build time: production by default, overridable for local development with
+/// `SUSU_APPROVE_ORIGIN=http://localhost:3000 cargo build`. It is deliberately not read
+/// at run time, so a poisoned environment cannot redirect an approval elsewhere.
+pub const APPROVE_ORIGIN: &str = match option_env!("SUSU_APPROVE_ORIGIN") {
+    Some(origin) => origin,
+    None => "https://susu.dev",
+};
 
 use std::ffi::OsString;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
 
+use crate::approval::{ApprovalId, ApprovalIdError};
 use crate::cli::{CliAction, Command, ParseError};
+use crate::commands::approve::{
+    ApproveError, ApproveRequest, BrowserOpener, Clock, DEFAULT_TIMEOUT, Loopback, run_approve,
+};
 use crate::commands::decrypt::{DecryptError, run_decrypt};
 use crate::commands::keygen::{KeygenError, run_keygen};
 use crate::commands::save::{SaveError, run_save};
 use crate::io_util::{BoundedReadError, read_bounded_to_string};
 use crate::keystore::{FsKeyStore, KeyStore, KeyStoreError, resolve_key_dir};
+use crate::loopback::{LoopbackServer, SystemBrowser, SystemClock, generate_token};
 
 /// Maximum sealed-secret input size read from stdin (1 MiB).
 ///
@@ -45,6 +64,79 @@ pub struct Runtime<'a> {
     pub stderr: &'a mut dyn Write,
     /// Whether `stdout` is connected to an interactive terminal.
     pub stdout_is_tty: bool,
+}
+
+/// Process-facing I/O for `susu approve`, injectable so dispatch is testable without
+/// binding ports, launching browsers or waiting on real time.
+pub trait ApproveIo {
+    /// Binds the loopback server.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if no loopback port can be bound.
+    fn bind(&self) -> io::Result<Box<dyn Loopback>>;
+
+    /// Generates the one-time token the approval page must echo.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if secure randomness is unavailable.
+    fn token(&self) -> io::Result<String>;
+
+    /// The browser launcher.
+    fn browser(&self) -> &dyn BrowserOpener;
+
+    /// The monotonic clock used for the wait deadline.
+    fn clock(&self) -> &dyn Clock;
+
+    /// The approval site origin.
+    fn origin(&self) -> &str;
+}
+
+/// Production [`ApproveIo`]: real loopback server, browser, clock and OS randomness.
+#[derive(Debug)]
+pub struct SystemApproveIo {
+    browser: SystemBrowser,
+    clock: SystemClock,
+}
+
+impl SystemApproveIo {
+    /// Creates the production I/O with the platform's browser opener.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            browser: SystemBrowser::platform(),
+            clock: SystemClock,
+        }
+    }
+}
+
+impl Default for SystemApproveIo {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ApproveIo for SystemApproveIo {
+    fn bind(&self) -> io::Result<Box<dyn Loopback>> {
+        LoopbackServer::bind().map(|server| Box::new(server) as Box<dyn Loopback>)
+    }
+
+    fn token(&self) -> io::Result<String> {
+        generate_token()
+    }
+
+    fn browser(&self) -> &dyn BrowserOpener {
+        &self.browser
+    }
+
+    fn clock(&self) -> &dyn Clock {
+        &self.clock
+    }
+
+    fn origin(&self) -> &str {
+        APPROVE_ORIGIN
+    }
 }
 
 impl fmt::Debug for Runtime<'_> {
@@ -112,6 +204,9 @@ enum CliError {
     Keygen(KeygenError),
     Save(SaveError),
     Decrypt(DecryptError),
+    ApprovalId(ApprovalIdError),
+    ApproveSetup(io::Error),
+    Approve(ApproveError),
     Stdin(BoundedReadError),
     Stdout(io::Error),
 }
@@ -124,6 +219,9 @@ impl CliError {
             | Self::Keygen(_)
             | Self::Save(_)
             | Self::Decrypt(_)
+            | Self::ApprovalId(_)
+            | Self::ApproveSetup(_)
+            | Self::Approve(_)
             | Self::Stdin(_)
             | Self::Stdout(_) => ExitCode::FAILURE,
         }
@@ -138,6 +236,9 @@ impl fmt::Display for CliError {
             Self::Keygen(err) => err.fmt(f),
             Self::Save(err) => err.fmt(f),
             Self::Decrypt(err) => err.fmt(f),
+            Self::ApprovalId(err) => err.fmt(f),
+            Self::ApproveSetup(err) => write!(f, "cannot start approval: {err}"),
+            Self::Approve(err) => err.fmt(f),
             Self::Stdin(err) => write!(f, "failed to read sealed secret from stdin: {err}"),
             Self::Stdout(err) => err.fmt(f),
         }
@@ -152,8 +253,10 @@ impl std::error::Error for CliError {
             Self::Keygen(err) => Some(err),
             Self::Save(err) => Some(err),
             Self::Decrypt(err) => Some(err),
+            Self::ApprovalId(err) => Some(err),
+            Self::Approve(err) => Some(err),
             Self::Stdin(err) => Some(err),
-            Self::Stdout(err) => Some(err),
+            Self::Stdout(err) | Self::ApproveSetup(err) => Some(err),
         }
     }
 }
@@ -211,14 +314,20 @@ fn execute_args(
                 stderr,
                 stdout_is_tty,
             };
-            dispatch_inner(&cmd, &mut rt)
+            dispatch_inner(&cmd, &mut rt, &SystemApproveIo::new())
         }
     }
 }
 
-/// Dispatches an already-parsed [`Command`] against an explicit [`Runtime`].
+/// Dispatches an already-parsed [`Command`] against an explicit [`Runtime`], using the
+/// real loopback server, browser and clock for `susu approve`.
 pub fn dispatch(cmd: &Command, rt: &mut Runtime<'_>) -> ExitCode {
-    match dispatch_inner(cmd, rt) {
+    dispatch_with(cmd, rt, &SystemApproveIo::new())
+}
+
+/// Like [`dispatch`], with the process-facing I/O of `susu approve` injected.
+pub fn dispatch_with(cmd: &Command, rt: &mut Runtime<'_>, approve: &dyn ApproveIo) -> ExitCode {
+    match dispatch_inner(cmd, rt, approve) {
         Ok(code) => code,
         Err(err) => {
             render_error(rt.stderr, &err);
@@ -227,7 +336,11 @@ pub fn dispatch(cmd: &Command, rt: &mut Runtime<'_>) -> ExitCode {
     }
 }
 
-fn dispatch_inner(cmd: &Command, rt: &mut Runtime<'_>) -> Result<ExitCode, CliError> {
+fn dispatch_inner(
+    cmd: &Command,
+    rt: &mut Runtime<'_>,
+    approve: &dyn ApproveIo,
+) -> Result<ExitCode, CliError> {
     match cmd {
         Command::Keygen => {
             let public_key = run_keygen(rt.store).map_err(CliError::Keygen)?;
@@ -253,6 +366,31 @@ fn dispatch_inner(cmd: &Command, rt: &mut Runtime<'_>) -> Result<ExitCode, CliEr
             )
             .map_err(CliError::Decrypt)?;
             Ok(outcome.exit_code)
+        }
+        Command::Approve(args) => {
+            let id = ApprovalId::parse(&args.approval_id).map_err(CliError::ApprovalId)?;
+            let server = approve.bind().map_err(CliError::ApproveSetup)?;
+            let token = approve.token().map_err(CliError::ApproveSetup)?;
+            let request = ApproveRequest {
+                id: &id,
+                token: &token,
+                origin: approve.origin(),
+                timeout: args.timeout.unwrap_or(DEFAULT_TIMEOUT),
+                no_browser: args.no_browser,
+            };
+            let outcome = run_approve(
+                &request,
+                rt.store,
+                server.as_ref(),
+                approve.browser(),
+                approve.clock(),
+                rt.stderr,
+            )
+            .map_err(CliError::Approve)?;
+            // The reason belongs on stdout: callers (agents especially) read stdout, and
+            // it is the one place that is always visible regardless of exit status.
+            writeln!(rt.stdout, "{}", outcome.message(&id)).map_err(CliError::Stdout)?;
+            Ok(outcome.exit_code())
         }
     }
 }
@@ -772,5 +910,290 @@ mod tests {
             sealed: Some(sealed3),
         });
         assert_eq!(dispatch(&save_arg_cmd2, &mut rt5), ExitCode::FAILURE);
+    }
+
+    mod approve_dispatch {
+        use std::cell::{Cell, RefCell};
+        use std::collections::VecDeque;
+        use std::rc::Rc;
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        use super::*;
+        use crate::commands::approve::{LoopbackRequest, Responder};
+
+        const ORIGIN: &str = "https://susu.dev";
+
+        fn status_body(status: &str) -> String {
+            format!(r#"{{"token":"tok","status":"{status}"}}"#)
+        }
+
+        struct NullResponder(Arc<Mutex<Vec<u16>>>);
+
+        impl Responder for NullResponder {
+            fn respond(
+                self: Box<Self>,
+                status: u16,
+                _body: Option<&str>,
+                _allow_origin: Option<&str>,
+            ) -> io::Result<()> {
+                self.0.lock().expect("statuses lock").push(status);
+                Ok(())
+            }
+        }
+
+        struct ScriptedServer {
+            requests: RefCell<VecDeque<LoopbackRequest>>,
+            clock: Rc<TickClock>,
+            fail: bool,
+        }
+
+        impl Loopback for ScriptedServer {
+            fn port(&self) -> u16 {
+                5151
+            }
+
+            fn next(&self, timeout: Duration) -> io::Result<Option<LoopbackRequest>> {
+                if self.fail {
+                    return Err(io::Error::other("accept failed"));
+                }
+                if let Some(req) = self.requests.borrow_mut().pop_front() {
+                    return Ok(Some(req));
+                }
+                self.clock.0.set(self.clock.0.get() + timeout);
+                Ok(None)
+            }
+        }
+
+        struct TickClock(Cell<Duration>, Instant);
+
+        impl Clock for TickClock {
+            fn now(&self) -> Instant {
+                self.1 + self.0.get()
+            }
+        }
+
+        struct NoBrowser;
+
+        impl BrowserOpener for NoBrowser {
+            fn open(&self, _url: &str) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct FakeIo {
+            token: Option<&'static str>,
+            bind_ok: bool,
+            server_fails: bool,
+            script: RefCell<Vec<String>>,
+            clock: Rc<TickClock>,
+            statuses: Arc<Mutex<Vec<u16>>>,
+            browser: NoBrowser,
+        }
+
+        impl FakeIo {
+            fn new(script: Vec<String>) -> Self {
+                Self {
+                    token: Some("tok"),
+                    bind_ok: true,
+                    server_fails: false,
+                    script: RefCell::new(script),
+                    clock: Rc::new(TickClock(Cell::new(Duration::ZERO), Instant::now())),
+                    statuses: Arc::default(),
+                    browser: NoBrowser,
+                }
+            }
+        }
+
+        impl ApproveIo for FakeIo {
+            fn bind(&self) -> io::Result<Box<dyn Loopback>> {
+                if !self.bind_ok {
+                    return Err(io::Error::other("no ports"));
+                }
+                let requests = self
+                    .script
+                    .borrow_mut()
+                    .drain(..)
+                    .map(|body| LoopbackRequest {
+                        method: "POST".into(),
+                        path: "/result".into(),
+                        origin: Some(ORIGIN.into()),
+                        body: body.into_bytes(),
+                        responder: Box::new(NullResponder(Arc::clone(&self.statuses))),
+                    })
+                    .collect();
+                Ok(Box::new(ScriptedServer {
+                    requests: RefCell::new(requests),
+                    clock: Rc::clone(&self.clock),
+                    fail: self.server_fails,
+                }))
+            }
+
+            fn token(&self) -> io::Result<String> {
+                self.token
+                    .map(str::to_owned)
+                    .ok_or_else(|| io::Error::other("no entropy"))
+            }
+
+            fn browser(&self) -> &dyn BrowserOpener {
+                &self.browser
+            }
+
+            fn clock(&self) -> &dyn Clock {
+                self.clock.as_ref()
+            }
+
+            fn origin(&self) -> &str {
+                ORIGIN
+            }
+        }
+
+        struct Ran {
+            code: ExitCode,
+            stdout: String,
+            stderr: String,
+        }
+
+        fn approve(id: &str, timeout: Option<Duration>, io_: &FakeIo, bad_stdout: bool) -> Ran {
+            let tmp = TempDir::new().expect("tempdir");
+            let store = FsKeyStore::new(tmp.path().join("keys"));
+            let mut stdin = io::empty();
+            let mut out = Vec::new();
+            let mut bad = FailingWriter;
+            let mut err = Vec::new();
+            let stdout: &mut dyn Write = if bad_stdout { &mut bad } else { &mut out };
+            let mut rt = Runtime {
+                store: &store,
+                stdin: &mut stdin,
+                stdout,
+                stderr: &mut err,
+                stdout_is_tty: false,
+            };
+            let cmd = Command::Approve(cli::ApproveArgs {
+                approval_id: id.to_owned(),
+                timeout,
+                no_browser: false,
+            });
+            let code = dispatch_with(&cmd, &mut rt, io_);
+            Ran {
+                code,
+                stdout: String::from_utf8(out).expect("utf8"),
+                stderr: String::from_utf8(err).expect("utf8"),
+            }
+        }
+
+        #[test]
+        fn exit_codes_and_stdout_reason_for_each_outcome() {
+            struct Case {
+                status: Option<&'static str>,
+                code: u8,
+                stdout_prefix: &'static str,
+            }
+            let cases = [
+                Case {
+                    status: Some("approved"),
+                    code: 0,
+                    stdout_prefix: "approved:",
+                },
+                Case {
+                    status: Some("rejected"),
+                    code: 3,
+                    stdout_prefix: "rejected:",
+                },
+                Case {
+                    status: Some("failed"),
+                    code: 1,
+                    stdout_prefix: "failed:",
+                },
+                Case {
+                    status: None,
+                    code: 4,
+                    stdout_prefix: "timeout:",
+                },
+            ];
+            for case in cases {
+                let script = case.status.map_or_else(Vec::new, |s| vec![status_body(s)]);
+                let io_ = FakeIo::new(script);
+                let ran = approve("apr_1", Some(Duration::from_secs(2)), &io_, false);
+                assert_eq!(ran.code, ExitCode::from(case.code), "{:?}", case.status);
+                assert!(ran.stdout.starts_with(case.stdout_prefix), "{}", ran.stdout);
+                assert!(ran.stdout.ends_with('\n'));
+                assert_eq!(
+                    ran.stderr
+                        .matches("/approve/apr_1?port=5151&token=tok")
+                        .count(),
+                    1
+                );
+                // The reason is not duplicated on stderr.
+                assert!(!ran.stderr.contains(case.stdout_prefix));
+            }
+        }
+
+        #[test]
+        fn default_timeout_applies_when_unspecified() {
+            let io_ = FakeIo::new(vec![]);
+            let ran = approve("apr_1", None, &io_, false);
+            assert_eq!(ran.code, ExitCode::from(4));
+            assert_eq!(io_.clock.0.get(), DEFAULT_TIMEOUT);
+        }
+
+        #[test]
+        fn setup_and_output_failures_are_reported_on_stderr_with_exit_1() {
+            let bad_id = approve("../x", None, &FakeIo::new(vec![]), false);
+            assert_eq!(bad_id.code, ExitCode::FAILURE);
+            assert!(bad_id.stderr.contains("invalid approval id"));
+            assert_eq!(bad_id.stdout, "");
+
+            let mut no_bind = FakeIo::new(vec![]);
+            no_bind.bind_ok = false;
+            let ran = approve("apr_1", None, &no_bind, false);
+            assert_eq!(ran.code, ExitCode::FAILURE);
+            assert!(ran.stderr.contains("cannot start approval: no ports"));
+
+            let mut no_token = FakeIo::new(vec![]);
+            no_token.token = None;
+            let ran = approve("apr_1", None, &no_token, false);
+            assert_eq!(ran.code, ExitCode::FAILURE);
+            assert!(ran.stderr.contains("cannot start approval: no entropy"));
+
+            let io_ = FakeIo::new(vec![status_body("approved")]);
+            let ran = approve("apr_1", None, &io_, true);
+            assert_eq!(ran.code, ExitCode::FAILURE);
+
+            let mut broken = FakeIo::new(vec![]);
+            broken.server_fails = true;
+            let ran = approve("apr_1", None, &broken, false);
+            assert_eq!(ran.code, ExitCode::FAILURE);
+            assert!(ran.stderr.contains("loopback server failed: accept failed"));
+            assert_eq!(ran.stdout, "");
+        }
+
+        #[test]
+        fn cli_errors_expose_their_sources() {
+            use std::error::Error as _;
+            let errs = [
+                CliError::ApprovalId(ApprovalIdError),
+                CliError::ApproveSetup(io::Error::other("x")),
+                CliError::Approve(ApproveError::Server(io::Error::other("y"))),
+            ];
+            for err in errs {
+                assert!(err.source().is_some());
+                assert_ne!(err.to_string(), "");
+                assert_eq!(err.exit_code(), ExitCode::FAILURE);
+            }
+        }
+
+        #[test]
+        fn system_io_binds_loopback_generates_tokens_and_uses_the_build_origin() {
+            let sys = SystemApproveIo::default();
+            let server = sys.bind().expect("bind");
+            assert_ne!(server.port(), 0);
+            assert_eq!(sys.token().expect("token").len(), 32);
+            assert_eq!(sys.origin(), APPROVE_ORIGIN);
+            let first = sys.clock().now();
+            assert!(sys.clock().now() >= first);
+            let _ = sys.browser();
+            assert!(format!("{sys:?}").contains("SystemApproveIo"));
+        }
     }
 }

@@ -317,6 +317,26 @@ pub trait KeyReader {
     fn burn(&self, id: &KeyId) -> Result<(), KeyStoreError>;
 }
 
+/// Read-only capability to look up one active private key by id.
+///
+/// Callers that only need to *check* a key (such as `susu approve`) take this instead of
+/// [`KeyReader`], so they cannot enumerate or burn keys.
+pub trait KeyLookup {
+    /// Loads the active private key identified by `id`, or `None` if it is missing,
+    /// burned, or expired. See [`KeyReader::load_key`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KeyStoreError`] under the same conditions as [`KeyReader::load_key`].
+    fn lookup_key(&self, id: &KeyId) -> Result<Option<PrivateKey>, KeyStoreError>;
+}
+
+impl<T: KeyReader + ?Sized> KeyLookup for T {
+    fn lookup_key(&self, id: &KeyId) -> Result<Option<PrivateKey>, KeyStoreError> {
+        self.load_key(id)
+    }
+}
+
 /// Read-side capability for loading saved sealed blobs.
 pub trait BlobReader {
     /// Reaps expired keys/blobs and loads the saved sealed blob identified by `id`.
@@ -334,9 +354,9 @@ pub trait DecryptStore: KeyReader + BlobReader {}
 impl<T: KeyReader + BlobReader> DecryptStore for T {}
 
 /// Full ephemeral private key and blob store combining all read/write capabilities.
-pub trait KeyStore: KeyWriter + BlobWriter + DecryptStore {}
+pub trait KeyStore: KeyWriter + BlobWriter + DecryptStore + KeyLookup {}
 
-impl<T: KeyWriter + BlobWriter + DecryptStore> KeyStore for T {}
+impl<T: KeyWriter + BlobWriter + DecryptStore + KeyLookup> KeyStore for T {}
 
 /// Resolves the key directory from environment lookups in priority order:
 /// 1. `SUSU_KEY_DIR`
