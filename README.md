@@ -35,6 +35,38 @@ CLI companion to interact with `susu` / `authsu`.
 
 Ephemeral private keys are burned automatically once delivery succeeds (pass `--keep` to retain until TTL expiry).
 
+### Approving privileged actions (step-up)
+
+Some `authsu` admin actions need a human to approve them with a passkey. The server answers
+such a request with `403 approval_needed` and an `approval_id`. Run:
+
+```bash
+susu approve <approval_id>
+```
+
+The CLI opens the approval page in your browser (and always prints the URL to stderr, so you
+can open it yourself, or use `--no-browser`). The page shows exactly what the server stored,
+and you approve it with your passkey. If the action returns a secret, the page only lets you
+approve once this CLI confirms that the sealing key's private half is on this machine, so
+run `susu keygen` first and pass that key in the original request. `susu approve` never
+creates a key.
+
+The outcome is always printed to **stdout** (progress and the URL go to stderr), so callers
+that only read stdout, such as agents, see why the command ended:
+
+| Exit | Meaning | stdout starts with |
+|---|---|---|
+| 0 | approved: retry the original request with the same `approval_id` | `approved:` |
+| 1 | failed (for example the approval expired) or an error | `failed:` / error on stderr |
+| 2 | usage error | |
+| 3 | the admin rejected it | `rejected:` |
+| 4 | nobody answered in time (`--timeout`, default 300 seconds) | `timeout:` |
+
+The CLI holds no credentials. It runs a loopback server on `127.0.0.1` that only answers
+requests carrying a one-time random token from the approval URL and the approval site's own
+`Origin`. The site origin is fixed at build time (`https://susu.dev`); to develop against a
+local frontend build with `SUSU_APPROVE_ORIGIN=http://localhost:3000 cargo build`.
+
 ## Development
 
 ```bash

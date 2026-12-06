@@ -6,6 +6,7 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::{Arg, ArgAction, ArgGroup, Command as ClapCommand, error::ErrorKind};
 
@@ -21,6 +22,9 @@ const ARG_ENV: &str = "env";
 const ARG_STDIN: &str = "stdin";
 const ARG_KEEP: &str = "keep";
 const ARG_COMMAND: &str = "command";
+const ARG_APPROVAL_ID: &str = "approval-id";
+const ARG_TIMEOUT: &str = "timeout";
+const ARG_NO_BROWSER: &str = "no-browser";
 const GROUP_SINK: &str = "sink";
 
 /// Parsed top-level CLI invocation.
@@ -41,6 +45,19 @@ pub enum Command {
     Save(SaveArgs),
     /// Decrypt a sealed `authsu` secret using a stored ephemeral private key.
     Decrypt(DecryptArgs),
+    /// Wait for an admin to approve a pending `authsu` approval in their browser.
+    Approve(ApproveArgs),
+}
+
+/// Parsed arguments for `susu approve`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApproveArgs {
+    /// Approval id from the `approval_needed` response.
+    pub approval_id: String,
+    /// How long to wait for the admin, or `None` for the default.
+    pub timeout: Option<Duration>,
+    /// Print the approval URL without launching a browser.
+    pub no_browser: bool,
 }
 
 /// Parsed arguments for `susu save`.
@@ -142,7 +159,8 @@ Examples:
   susu decrypt <SEALED>                       # Print secret in an interactive terminal
   susu decrypt <SEALED> --env API_KEY -- cmd  # Run cmd with the secret in API_KEY
   BLOB=$(susu save <PUBKEY> <SEALED>)         # Save sealed secret and capture its blob ID
-  susu decrypt \"$BLOB\" --stdin -- cmd         # Decrypt saved blob into cmd's stdin",
+  susu decrypt \"$BLOB\" --stdin -- cmd         # Decrypt saved blob into cmd's stdin
+  susu approve <APPROVAL_ID>                  # Wait for an admin to approve a pending action",
         )
         .subcommand_required(false)
         .arg_required_else_help(true)
@@ -157,6 +175,56 @@ Examples:
         )
         .subcommand(build_save_cmd())
         .subcommand(build_decrypt_cmd())
+        .subcommand(build_approve_cmd())
+}
+
+fn build_approve_cmd() -> ClapCommand {
+    ClapCommand::new("approve")
+        .about("Wait for an admin to approve a pending action in their browser")
+        .long_about(
+            "Opens the approval page for an 'approval_needed' response and waits for the \
+             admin to approve or reject it with their passkey. If the approval is bound to \
+             a sealing key, the key must already exist locally (from 'susu keygen'); this \
+             command never creates one.\n\n\
+             The result is printed to stdout. Exit status: 0 approved, 1 failed or error, \
+             2 usage error, 3 rejected, 4 timed out. After 0, retry the original request \
+             with the same approval id.",
+        )
+        .after_help(
+            "\
+Examples:
+  susu approve <APPROVAL_ID>
+  susu approve <APPROVAL_ID> --timeout 120
+  susu approve <APPROVAL_ID> --no-browser   # print the URL to open yourself",
+        )
+        .arg(
+            Arg::new(ARG_APPROVAL_ID)
+                .value_name("APPROVAL_ID")
+                .required(true)
+                .help("Approval id from the approval_needed response"),
+        )
+        .arg(
+            Arg::new(ARG_TIMEOUT)
+                .long(ARG_TIMEOUT)
+                .value_name("SECONDS")
+                .value_parser(parse_timeout_secs)
+                .help("Seconds to wait for the admin (default 300)"),
+        )
+        .arg(
+            Arg::new(ARG_NO_BROWSER)
+                .long(ARG_NO_BROWSER)
+                .action(ArgAction::SetTrue)
+                .help("Print the approval URL to stderr without launching a browser"),
+        )
+}
+
+fn parse_timeout_secs(raw: &str) -> Result<Duration, String> {
+    match raw.parse::<u64>() {
+        Ok(secs) if secs > 0 => Ok(Duration::from_secs(secs)),
+        _ => Err(format!(
+            "invalid timeout '{raw}' (must be a whole number of seconds greater than 0)"
+        )),
+    }
 }
 
 fn build_save_cmd() -> ClapCommand {
@@ -311,6 +379,9 @@ fn dispatch_subcommand(sub: Option<(&str, &clap::ArgMatches)>) -> Result<CliActi
         Some(("decrypt", sub_matches)) => {
             Ok(CliAction::Run(Command::Decrypt(parse_decrypt(sub_matches))))
         }
+        Some(("approve", sub_matches)) => {
+            Ok(CliAction::Run(Command::Approve(parse_approve(sub_matches))))
+        }
         _ => Err(ParseError {
             message: "error: unhandled subcommand\n".to_owned(),
         }),
@@ -327,6 +398,17 @@ fn parse_save(sub: &clap::ArgMatches) -> SaveArgs {
         .filter(|s| s.as_str() != "-")
         .cloned();
     SaveArgs { public_key, sealed }
+}
+
+fn parse_approve(sub: &clap::ArgMatches) -> ApproveArgs {
+    ApproveArgs {
+        approval_id: sub
+            .get_one::<String>(ARG_APPROVAL_ID)
+            .cloned()
+            .unwrap_or_default(),
+        timeout: sub.get_one::<Duration>(ARG_TIMEOUT).copied(),
+        no_browser: sub.get_flag(ARG_NO_BROWSER),
+    }
 }
 
 fn parse_decrypt(sub: &clap::ArgMatches) -> DecryptArgs {
@@ -446,6 +528,31 @@ mod tests {
                     keep_key: false,
                 })),
             ),
+            (
+                "approve_defaults",
+                vec!["susu", "approve", "apr_123"],
+                CliAction::Run(Command::Approve(ApproveArgs {
+                    approval_id: "apr_123".to_owned(),
+                    timeout: None,
+                    no_browser: false,
+                })),
+            ),
+            (
+                "approve_timeout_and_no_browser",
+                vec![
+                    "susu",
+                    "approve",
+                    "apr_123",
+                    "--timeout",
+                    "90",
+                    "--no-browser",
+                ],
+                CliAction::Run(Command::Approve(ApproveArgs {
+                    approval_id: "apr_123".to_owned(),
+                    timeout: Some(Duration::from_secs(90)),
+                    no_browser: true,
+                })),
+            ),
         ];
 
         for (name, argv, expected) in cases {
@@ -555,6 +662,17 @@ mod tests {
                 "auth.susu.dev",
             ),
             ("save_help", &["susu", "save", "--help"], "PUBKEY"),
+            ("long_help_approve", &["susu", "--help"], "approve"),
+            (
+                "approve_help",
+                &["susu", "approve", "--help"],
+                "APPROVAL_ID",
+            ),
+            (
+                "approve_help_exit_codes",
+                &["susu", "approve", "--help"],
+                "3 rejected",
+            ),
             ("decrypt_help", &["susu", "decrypt", "--help"], "--out"),
             (
                 "decrypt_help_non_tty",
@@ -568,6 +686,42 @@ mod tests {
             assert!(
                 matches!(action, CliAction::DisplayText(ref text) if text.contains(expected_substr)),
                 "case '{name}': expected DisplayText containing '{expected_substr}', got {action:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_rejects_invalid_approve_invocations_table() {
+        let cases: &[(&str, &[&str], &str)] = &[
+            ("approve_missing_id", &["susu", "approve"], "APPROVAL_ID"),
+            (
+                "approve_extra_positional",
+                &["susu", "approve", "a", "b"],
+                "unexpected argument",
+            ),
+            (
+                "approve_zero_timeout",
+                &["susu", "approve", "a", "--timeout", "0"],
+                "invalid timeout",
+            ),
+            (
+                "approve_negative_timeout",
+                &["susu", "approve", "a", "--timeout", "-5"],
+                "unexpected argument '-5'",
+            ),
+            (
+                "approve_non_numeric_timeout",
+                &["susu", "approve", "a", "--timeout", "soon"],
+                "invalid timeout 'soon'",
+            ),
+        ];
+
+        for &(name, argv, expected_substr) in cases {
+            let err = parse_args(argv.iter().copied()).expect_err("should reject");
+            assert!(
+                err.message.contains(expected_substr),
+                "case '{name}': expected '{expected_substr}' in:\n{}",
+                err.message
             );
         }
     }
