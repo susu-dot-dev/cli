@@ -66,6 +66,17 @@ build: ## Build release binary
 install: ## Install release binary to ~/.cargo/bin
 	cargo install --path . --locked
 
+# Where `install-local` puts the binary: $CARGO_INSTALL_ROOT/bin, else $CARGO_HOME/bin,
+# else ~/.cargo/bin (the same places `cargo install` uses).
+LOCAL_BIN_DIR ?= $(if $(CARGO_INSTALL_ROOT),$(CARGO_INSTALL_ROOT)/bin,$(if $(CARGO_HOME),$(CARGO_HOME)/bin,$(HOME)/.cargo/bin))
+
+.PHONY: install-local
+install-local: ## Build with approval origin http://localhost:3000 and install it as susu_local
+	SUSU_APPROVE_ORIGIN=http://localhost:3000 cargo build --release --locked --target-dir target/local
+	install -d "$(LOCAL_BIN_DIR)"
+	install -m 0755 target/local/release/susu "$(LOCAL_BIN_DIR)/susu_local"
+	@echo "installed $(LOCAL_BIN_DIR)/susu_local (approval origin http://localhost:3000)"
+
 .PHONY: clean
 clean: ## Remove build and coverage artifacts
 	cargo clean
