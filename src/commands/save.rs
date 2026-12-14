@@ -2,7 +2,7 @@
 //!
 //! Validates a recipient public key and sealed secret blob, persists the blob
 //! under the key store's managed `blobs/` directory, and returns an opaque
-//! [`BlobId`] (`susu:blob:<KeyId>`).
+//! [`BlobId`] (the recipient public key's 44-character encoding).
 
 use std::fmt;
 
@@ -133,7 +133,7 @@ mod tests {
             None,
         )
         .expect("save from arg");
-        assert_eq!(blob_id.to_string(), format!("susu:blob:{pub_str}"));
+        assert_eq!(blob_id.to_string(), pub_str);
         assert_eq!(store.saved.borrow()[0].1, sealed);
 
         let store2 = FakeBlobWriter::ok();
@@ -146,7 +146,7 @@ mod tests {
             Some(&format!("\n{sealed}\n")),
         )
         .expect("save from stdin");
-        assert_eq!(blob_id2.to_string(), format!("susu:blob:{pub_str}"));
+        assert_eq!(blob_id2.to_string(), pub_str);
         assert_eq!(store2.saved.borrow()[0].1, sealed);
     }
 
@@ -217,7 +217,7 @@ mod tests {
             Case {
                 name: "blob_id_rejected_as_sealed",
                 public_key: pub_str.clone(),
-                sealed: Some(format!("susu:blob:{pub_str}")),
+                sealed: Some(pub_str),
                 stdin: None,
                 expected_substr: "invalid sealed secret",
                 expect_source: true,

@@ -41,7 +41,7 @@ pub enum CliAction {
 pub enum Command {
     /// Generate an ephemeral X25519 key pair and print the `authsu` public key.
     Keygen,
-    /// Save a sealed `authsu` secret for a stored ephemeral key and print its blob ID.
+    /// Save a sealed `authsu` secret for a stored ephemeral key and print its saved-secret ID.
     Save(SaveArgs),
     /// Decrypt a sealed `authsu` secret using a stored ephemeral private key.
     Decrypt(DecryptArgs),
@@ -152,14 +152,14 @@ pub fn build_cli() -> ClapCommand {
         .about(DESCRIPTION)
         .after_help(
             "\
-Keys and saved blobs expire after 30 minutes (override directory with SUSU_KEY_DIR).
+Keys and saved secrets expire after 30 minutes (override directory with SUSU_KEY_DIR).
 
 Examples:
   susu keygen                                 # Print a public key for auth.susu.dev
   susu decrypt <SEALED>                       # Print secret in an interactive terminal
   susu decrypt <SEALED> --env API_KEY -- cmd  # Run cmd with the secret in API_KEY
-  BLOB=$(susu save <PUBKEY> <SEALED>)         # Save sealed secret and capture its blob ID
-  susu decrypt \"$BLOB\" --stdin -- cmd         # Decrypt saved blob into cmd's stdin
+  ID=$(susu save <PUBKEY> <SEALED>)           # Save sealed secret and capture its ID
+  susu decrypt \"$ID\" --stdin -- cmd           # Decrypt the saved secret into cmd's stdin
   susu approve <APPROVAL_ID>                  # Wait for an admin to approve a pending action",
         )
         .subcommand_required(false)
@@ -229,17 +229,17 @@ fn parse_timeout_secs(raw: &str) -> Result<Duration, String> {
 
 fn build_save_cmd() -> ClapCommand {
     ClapCommand::new("save")
-        .about("Save a sealed secret and print a blob ID for 'susu decrypt'")
+        .about("Save a sealed secret and print an ID for 'susu decrypt'")
         .long_about(
             "Stores a sealed secret for an active key (created by 'susu keygen', under 30 \
-             minutes old, and not yet used) and prints a blob ID to stdout. Only one blob \
+             minutes old, and not yet used) and prints an ID to stdout. Only one secret \
              can be saved per key, and it expires with the key.",
         )
         .after_help(
             "\
 Examples:
-  BLOB=$(susu save <PUBKEY> <SEALED>)
-  susu decrypt \"$BLOB\" --env API_KEY -- ./deploy.sh
+  ID=$(susu save <PUBKEY> <SEALED>)
+  susu decrypt \"$ID\" --env API_KEY -- ./deploy.sh
 
   echo <SEALED> | susu save <PUBKEY> | susu decrypt --stdin -- ./deploy.sh",
         )
@@ -258,13 +258,13 @@ Examples:
 
 fn build_decrypt_cmd() -> ClapCommand {
     ClapCommand::new("decrypt")
-        .about("Decrypt a sealed secret or saved blob ID")
+        .about("Decrypt a sealed secret or a saved secret ID")
         .long_about(
-            "Decrypts a sealed secret (or a blob ID from 'susu save') using its matching key.\n\n\
+            "Decrypts a sealed secret (or an ID printed by 'susu save') using its matching key.\n\n\
              Without --out, --env, or --stdin, the secret is printed to stdout only in an \
              interactive terminal; non-interactive callers (such as scripts or agents) must \
              use one of those flags.\n\n\
-             The key (and any saved blob) is deleted once delivery succeeds unless --keep is \
+             The key (and any saved secret) is deleted once delivery succeeds unless --keep is \
              passed. If delivery fails, the key is kept so you can retry.",
         )
         .after_help(
@@ -273,12 +273,12 @@ Examples:
   susu decrypt <SEALED>
   susu decrypt <SEALED> --out ./secret.txt
   susu decrypt <SEALED> --env API_KEY -- ./deploy.sh
-  susu decrypt <BLOB_ID> --stdin -- ./deploy.sh",
+  susu decrypt <ID> --stdin -- ./deploy.sh",
         )
         .arg(
             Arg::new(ARG_SEALED)
-                .value_name("SEALED_OR_BLOB_ID")
-                .help("Sealed secret blob or saved blob ID (reads from stdin if omitted or '-')"),
+                .value_name("SEALED_OR_ID")
+                .help("Sealed secret or saved secret ID (reads from stdin if omitted or '-')"),
         )
         .arg(
             Arg::new(ARG_OUT)
@@ -315,7 +315,9 @@ Examples:
             Arg::new(ARG_KEEP)
                 .long(ARG_KEEP)
                 .action(ArgAction::SetTrue)
-                .help("Keep the key (and any saved blob) after decryption instead of deleting it"),
+                .help(
+                    "Keep the key (and any saved secret) after decryption instead of deleting it",
+                ),
         )
         .arg(
             Arg::new(ARG_COMMAND)

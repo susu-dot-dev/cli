@@ -20,7 +20,7 @@ use zeroize::Zeroizing;
 use crate::cli::{DecryptArgs, DecryptSink};
 use crate::commands::sink::{ExecInput, deliver_to_tty, exec_with_secret, write_secret_file};
 use crate::keystore::{BlobId, DecryptStore, KeyId, KeyStoreError};
-use crate::seal::{SealError, SealedSecret};
+use crate::seal::{PublicKey, SealError, SealedSecret};
 
 pub use crate::commands::sink::redact_bytes;
 
@@ -204,13 +204,25 @@ enum DecryptInput {
     Blob(BlobId),
 }
 
+/// Classifies `raw_input` as a sealed secret or a saved blob ID.
+///
+/// The two shapes are disjoint by construction: a saved blob ID is a recipient public key
+/// (`RECIPIENT_LEN` = 33 raw bytes), while a valid sealed secret is at least `MIN_SEALED_LEN`
+/// = 49 raw bytes. A sealed secret is therefore tried first, and anything that is not one but
+/// is a valid recipient encoding is treated as a blob ID. Otherwise the input is reported as an
+/// invalid sealed secret.
 fn parse_decrypt_input(raw_input: &str) -> Result<DecryptInput, DecryptError> {
-    if BlobId::has_prefix(raw_input) {
-        let blob_id = BlobId::parse(raw_input).map_err(DecryptError::KeyStore)?;
-        return Ok(DecryptInput::Blob(blob_id));
+    match SealedSecret::parse(raw_input) {
+        Ok(sealed) => Ok(DecryptInput::Sealed(sealed)),
+        Err(sealed_err) => PublicKey::decode_recipient(raw_input).map_or(
+            Err(DecryptError::InvalidSealed(sealed_err)),
+            |public_key| {
+                Ok(DecryptInput::Blob(BlobId::from_key_id(
+                    KeyId::from_public_key(&public_key),
+                )))
+            },
+        ),
     }
-    let sealed = SealedSecret::parse(raw_input).map_err(DecryptError::InvalidSealed)?;
-    Ok(DecryptInput::Sealed(sealed))
 }
 
 fn open_saved_blob(
@@ -958,6 +970,63 @@ mod tests {
     }
 
     #[test]
+    fn parse_decrypt_input_classifies_by_shape_table() {
+        struct Case {
+            name: &'static str,
+            input: String,
+            expect_blob: Option<bool>,
+        }
+
+        let (_sk, pk) = PrivateKey::generate();
+        let recipient = pk.encode_recipient();
+        let sealed = seal(&pk, b"x").expect("seal");
+        let cases = [
+            Case {
+                name: "sealed_secret",
+                input: sealed,
+                expect_blob: Some(false),
+            },
+            Case {
+                name: "bare_recipient_id",
+                input: recipient.clone(),
+                expect_blob: Some(true),
+            },
+            Case {
+                name: "prefixed_id_is_not_special",
+                input: format!("susu:blob:{recipient}"),
+                expect_blob: None,
+            },
+            Case {
+                name: "garbage",
+                input: "not-base64!".to_owned(),
+                expect_blob: None,
+            },
+            Case {
+                name: "valid_base64_wrong_suite_and_length",
+                input: "AAAA".to_owned(),
+                expect_blob: None,
+            },
+        ];
+        for case in cases {
+            let got = parse_decrypt_input(&case.input);
+            let (is_blob, blob_text) = match &got {
+                Ok(DecryptInput::Blob(id)) => (Some(true), id.to_string()),
+                Ok(DecryptInput::Sealed(_)) => (Some(false), String::new()),
+                Err(_) => (None, String::new()),
+            };
+            assert_eq!(is_blob, case.expect_blob, "{}", case.name);
+            assert!(
+                is_blob.is_some() || matches!(got, Err(DecryptError::InvalidSealed(_))),
+                "{}",
+                case.name
+            );
+            if is_blob == Some(true) {
+                assert_eq!(blob_text, recipient, "{}", case.name);
+            }
+        }
+    }
+
+    #[test]
     fn decrypt_by_blob_id_burns_both_key_and_blob_unless_keep_is_set() {
         let (sk, pk) = PrivateKey::generate();
         let id = KeyId::from_public_key(&pk);
@@ -971,10 +1040,11 @@ mod tests {
         let mut out = Vec::new();
         let mut err = Vec::new();
 
-        // Invalid blob ID (has prefix, invalid key id) fails with InvalidBlobId.
+        // Input that is neither a sealed secret nor a recipient-shaped ID is rejected as an
+        // invalid sealed secret.
         let bad_id_err = run_decrypt(
             &DecryptArgs {
-                sealed: Some("susu:blob:../bad".to_owned()),
+                sealed: Some("../bad".to_owned()),
                 sink: DecryptSink::TtyStdout,
                 keep_key: false,
             },
@@ -985,10 +1055,7 @@ mod tests {
             &mut err,
         )
         .unwrap_err();
-        assert!(matches!(
-            bad_id_err,
-            DecryptError::KeyStore(KeyStoreError::InvalidBlobId)
-        ));
+        assert!(matches!(bad_id_err, DecryptError::InvalidSealed(_)));
 
         // Non-TTY stdout refusal happens before burning or removing blob.
         let e = run_decrypt(

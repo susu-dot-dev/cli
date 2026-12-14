@@ -793,7 +793,7 @@ mod tests {
         });
         assert_eq!(dispatch(&save_cmd, &mut rt), ExitCode::SUCCESS);
         let blob_id = String::from_utf8(out).expect("utf8").trim().to_owned();
-        assert_eq!(blob_id, format!("susu:blob:{pub_str}"));
+        assert_eq!(blob_id, pub_str);
 
         // Decrypt using blob_id via stdin.
         let mut out2 = Vec::new();
@@ -879,7 +879,7 @@ mod tests {
             stdout_is_tty: true,
         };
         let dec_blob_cmd = Command::Decrypt(cli::DecryptArgs {
-            sealed: Some(format!("susu:blob:{pub_str2}")),
+            sealed: Some(pub_str2),
             sink: cli::DecryptSink::TtyStdout,
             keep_key: false,
         });

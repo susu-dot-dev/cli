@@ -38,9 +38,6 @@ pub const MAX_KEY_FILE_BYTES: usize = 4096;
 /// Maximum size in bytes of a single saved sealed blob written to or read from disk (1 MiB).
 pub const MAX_BLOB_FILE_BYTES: usize = 1024 * 1024;
 
-/// Prefix identifying an opaque saved blob identifier (`susu:blob:<KeyId>`).
-pub const BLOB_ID_PREFIX: &str = "susu:blob:";
-
 const KEY_EXTENSION: &str = "pem";
 const BLOB_DIR_NAME: &str = "blobs";
 const BLOB_EXTENSION: &str = "sealed";
@@ -84,7 +81,10 @@ impl KeyId {
     }
 }
 
-/// Validated opaque identifier (`susu:blob:<KeyId>`) for a saved sealed blob.
+/// Validated identifier for a saved sealed blob.
+///
+/// A saved blob is stored under the [`KeyId`] of the ephemeral key it is sealed to, so its
+/// identifier is exactly that key's 44-character recipient encoding.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlobId(KeyId);
 
@@ -93,26 +93,6 @@ impl BlobId {
     #[must_use]
     pub const fn from_key_id(id: KeyId) -> Self {
         Self(id)
-    }
-
-    /// Returns `true` if `raw` starts with [`BLOB_ID_PREFIX`].
-    #[must_use]
-    pub fn has_prefix(raw: &str) -> bool {
-        raw.starts_with(BLOB_ID_PREFIX)
-    }
-
-    /// Parses and validates an opaque [`BlobId`] (`susu:blob:<KeyId>`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`KeyStoreError::InvalidBlobId`] if `raw` does not start with
-    /// [`BLOB_ID_PREFIX`] or its key component is not a valid [`KeyId`].
-    pub fn parse(raw: &str) -> Result<Self, KeyStoreError> {
-        let Some(rest) = raw.strip_prefix(BLOB_ID_PREFIX) else {
-            return Err(KeyStoreError::InvalidBlobId);
-        };
-        let key_id = KeyId::parse(rest).map_err(|_| KeyStoreError::InvalidBlobId)?;
-        Ok(Self(key_id))
     }
 
     /// Returns the associated [`KeyId`].
@@ -124,7 +104,7 @@ impl BlobId {
 
 impl fmt::Display for BlobId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{BLOB_ID_PREFIX}{}", self.0.as_str())
+        f.write_str(self.0.as_str())
     }
 }
 
@@ -145,8 +125,6 @@ pub enum KeyStoreError {
     NoKeyDir,
     /// A key identifier failed filename-safety validation.
     InvalidKeyId,
-    /// A blob identifier failed format or filename-safety validation.
-    InvalidBlobId,
     /// No active ephemeral private key exists for the requested key identifier.
     KeyNotFound(KeyId),
     /// A sealed blob is already saved for the requested key identifier.
@@ -189,7 +167,6 @@ impl fmt::Display for KeyStoreError {
                 "cannot determine key directory: set SUSU_KEY_DIR, XDG_RUNTIME_DIR, XDG_STATE_HOME, or HOME",
             ),
             Self::InvalidKeyId => f.write_str("invalid ephemeral key identifier"),
-            Self::InvalidBlobId => f.write_str("invalid saved blob identifier"),
             Self::KeyNotFound(id) => write!(
                 f,
                 "no active ephemeral key found for '{}' (it may have expired or been burned)",
@@ -244,7 +221,6 @@ impl std::error::Error for KeyStoreError {
             Self::Io { source, .. } => Some(source),
             Self::NoKeyDir
             | Self::InvalidKeyId
-            | Self::InvalidBlobId
             | Self::KeyNotFound(_)
             | Self::BlobAlreadyExists(_)
             | Self::BlobNotFound(_)
@@ -1511,15 +1487,7 @@ mod tests {
         let key_id = KeyId::from_public_key(&pk);
         let blob_id = BlobId::from_key_id(key_id.clone());
 
-        assert!(BlobId::has_prefix(&blob_id.to_string()));
-        assert!(!BlobId::has_prefix("not-a-blob"));
-        assert_eq!(BlobId::parse(&blob_id.to_string()).expect("parse"), blob_id);
-        for bad in ["", "other:blob:abc", "susu:blob:", "susu:blob:../evil"] {
-            let err = BlobId::parse(bad).unwrap_err();
-            assert!(matches!(err, KeyStoreError::InvalidBlobId));
-            assert!(err.source().is_none());
-            assert!(err.to_string().contains("invalid saved blob identifier"));
-        }
+        assert_eq!(blob_id.to_string(), key_id.as_str());
 
         // Oversized blob is rejected before touching disk.
         let huge = "A".repeat(MAX_BLOB_FILE_BYTES + 1);
