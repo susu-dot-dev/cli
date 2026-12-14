@@ -270,7 +270,7 @@ fn binary_save_and_decrypt_blob_id_one_time_and_keep() {
         .expect("utf8")
         .trim()
         .to_owned();
-    assert_eq!(blob_id, format!("susu:blob:{pubkey_str}"));
+    assert_eq!(blob_id, pubkey_str);
     #[cfg(unix)]
     {
         let blobs_dir_mode = fs::metadata(key_dir.join("blobs"))

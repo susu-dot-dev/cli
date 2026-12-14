@@ -35,6 +35,15 @@ CLI companion to interact with `susu` / `authsu`.
 
 Ephemeral private keys are burned automatically once delivery succeeds (pass `--keep` to retain until TTL expiry).
 
+To avoid copying a long sealed string around, save it first. `susu save` stores the sealed
+secret for the key and prints a short ID (the same 44-character `publicKey`), which `susu decrypt`
+accepts in place of the sealed secret:
+
+```bash
+ID=$(susu save <publicKey> <sealed>)
+susu decrypt "$ID" --env SUSU_API_KEY -- sh -c '...'
+```
+
 ### Approving privileged actions (step-up)
 
 Some `authsu` admin actions need a human to approve them with a passkey. The server answers

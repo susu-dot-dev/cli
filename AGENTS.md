@@ -35,6 +35,7 @@ Keep layers cleanly separated with downward-only dependencies:
 - **Atomic file writes & cleanup.** Create secret and key files with `0600` mode at open time (never `create` then `chmod`). Refuse to overwrite `--out` unless `--force` is passed; with `--force`, write to a private sibling temp file, `sync_all`, and atomically `rename`, removing the temp file on any error.
 - **Resilience to concurrent filesystem side effects.** Verify directories are real `0700` directories (never symlinks) before *any* `read_dir` or `remove_file` (including lazy reaping and burning). Never create directories on disk before validating preconditions. Preserve unrelated non-`.pem`/non-`.sealed` files during reaping, ignore `ErrorKind::NotFound` when reaping or burning, and skip corrupted, unreadable, non-`.pem`, or dangling-symlink entries during key enumeration so a stray file cannot block decryption with another valid key.
 - **Bind saved blobs strictly to their key.** When decrypting by `BlobId`, open only with `blob_id.key_id()` so a mismatched blob can never decrypt with or burn a different active key.
+- **Classify `decrypt` input structurally, never by a textual tag.** A saved-secret ID is a bare recipient public key (33 raw bytes), a sealed secret is at least 49 raw bytes, so the two are disjoint. Parse as a sealed secret first; fall back to a recipient-shaped ID; otherwise report `InvalidSealed`. Do not reintroduce an identifier prefix.
 
 ## Adding a Subcommand or Store Operation
 
